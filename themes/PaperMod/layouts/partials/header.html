@@ -54,7 +54,7 @@
                     </svg>
                 </button>
                 {{- end }}
-                
+
                 {{- if (not site.Params.disableLangToggle) }}
                     {{- $lang := .Lang}}
                     {{- $separator := or $label_text (not site.Params.disableThemeToggle)}}
@@ -64,10 +64,13 @@
                         {{- range . -}}
                         {{- if ne $lang .Lang }}
                         <li>
-                            <a href="{{- .Permalink -}}" title="{{ .Language.Params.languageAltTitle | default (.Language.LanguageName | emojify) | default (.Lang | title) }}"
+                            <a href="{{- .Permalink -}}" class="lang-flag-link"
+                                title="{{ .Language.LanguageName | default (.Lang | title) }}"
                                 aria-label="{{ .Language.LanguageName | default (.Lang | title) }}">
-                                {{- if (and site.Params.displayFullLangName (.Language.LanguageName)) }}
-                                {{- .Language.LanguageName | emojify -}}
+                                {{- if eq .Lang "tr" }}
+                                <img src="{{ "flags/tr.svg" | relURL }}" alt="Türkçe" class="lang-flag">
+                                {{- else if eq .Lang "en" }}
+                                <img src="{{ "flags/gb.svg" | relURL }}" alt="English" class="lang-flag">
                                 {{- else }}
                                 {{- .Lang | title -}}
                                 {{- end -}}

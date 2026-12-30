@@ -4,88 +4,110 @@ date: 2026-05-20
 draft: false
 build:
   list: local
-description: "I add a small Alpine jumpbox, fix early DHCP and DNS issues, and reach the pfSense web UI through SSH forwarding."
+description: "I put a small Alpine jumpbox on the LAN side, got past the DHCP and DNS problems, and reached the pfSense UI through an SSH tunnel."
 tags: ["homelab", "alpine", "jumpbox", "pfsense", "ssh", "networking"]
 ShowToc: true
 TocOpen: true
 ---
 
-In [Part 1]({{< ref "/homelab/part-1" >}}), pfSense booted with a WAN side and a LAN side. In this part, I add the first internal Linux VM: a small Alpine jumpbox on the pfSense LAN.
+At the end of [Part 1]({{< ref "/homelab/part-1" >}}) pfSense was running but nothing lived on its LAN side. The first internal machine is a small Alpine VM that works as a jumpbox. I SSH into it from my laptop and tunnel to the web UIs inside the lab, so I don't open a port for every service.
 
-This jumpbox becomes my first stable door into the lab. I use it for SSH, local forwarding, package installs, and later access to internal services without exposing those services directly.
-
----
-
-## What I Built
+It looked simple on paper. I got stuck in three places on Alpine and four more on the way to the pfSense UI.
 
 ```text
-VM name:     prod-alpine
-VM ID:       102
-OS:          Alpine Linux
-Network:     vmbr1
-IP:          10.10.1.50/24
-Gateway:     10.10.1.1
-Role:        jumpbox / bastion
-```
-
-{{< slideshow >}}
-  {{< slide src="../part-1/img/alpine-vm-01-general.png" caption="Alpine VM creation in Proxmox: VM ID 102, name prod-alpine." >}}
-  {{< slide src="../part-1/img/alpine-vm-07-network.png" caption="Network device on vmbr1. The jumpbox sits behind pfSense, not on the upstream LAN." >}}
-  {{< slide src="../part-1/img/alpine-vm-08-confirm.png" caption="Final Alpine VM confirmation before installation." >}}
-{{< /slideshow >}}
-
----
-
-## Why This Matters
-
-The jumpbox gives the lab a controlled management path. Instead of opening every internal service to my laptop, I connect to one small Linux machine and forward only the service I need.
-
-That pattern becomes useful later for:
-
-- pfSense web access;
-- Portainer and Wazuh dashboards;
-- internal Linux administration;
-- keeping management access predictable while firewall rules evolve.
-
----
-
-## Topology Slice
-
-```text
-Laptop
+Laptop                 192.168.1.40
   |
 home LAN / upstream router
   |
-pfSense WAN
-pfSense LAN 10.10.1.1
+pfSense WAN            192.168.1.87
+pfSense LAN            10.10.1.1
   |
-Alpine jumpbox 10.10.1.50
+Alpine jumpbox         10.10.1.50
 ```
 
----
+## The Alpine VM
 
-## Build Steps
+| Setting | Value |
+| --- | --- |
+| VM ID / name | 102 / prod-alpine |
+| CPU | 1 core |
+| RAM | 1 GB |
+| Disk | 16 GB |
+| Network | vmbr1, no VLAN tag |
+| IP | 10.10.1.50/24 |
 
-### Install Alpine
+{{< slideshow >}}
+  {{< slide src="../part-1/img/alpine-vm-01-general.png" caption="VM ID 102, name prod-alpine." >}}
+  {{< slide src="../part-1/img/alpine-vm-02-os.png" caption="Alpine standard 3.23.4 ISO." >}}
+  {{< slide src="../part-1/img/alpine-vm-03-system.png" caption="System tab at its defaults: i440fx, SeaBIOS, VirtIO SCSI." >}}
+  {{< slide src="../part-1/img/alpine-vm-04-disks.png" caption="Disk: 16 GB on local-zfs." >}}
+  {{< slide src="../part-1/img/alpine-vm-05-cpu.png" caption="CPU: 1 core." >}}
+  {{< slide src="../part-1/img/alpine-vm-06-memory.png" caption="RAM: 1024 MB." >}}
+  {{< slide src="../part-1/img/alpine-vm-07-network.png" caption="NIC on vmbr1, the LAN side of pfSense." >}}
+  {{< slide src="../part-1/img/alpine-vm-08-confirm.png" caption="Summary before creating the VM." >}}
+{{< /slideshow >}}
 
-The installer starts from the live ISO:
+## DHCP on the pfSense LAN
 
-```sh
-setup-alpine
-```
-
-I kept the VM small:
+Alpine needs an address, so I turned on LAN DHCP from the pfSense console (`2) Set interface(s) IP address`):
 
 ```text
-CPU:      1 core
-RAM:      1 GB
-Disk:     16 GB
-Bridge:   vmbr1
+LAN IP:                    10.10.1.1
+Subnet bit count:          24
+Upstream gateway:          empty
+DHCP server on LAN:        yes
+DHCP range start:          10.10.1.50
+DHCP range end:            10.10.1.100
+Revert web config to HTTP: yes
 ```
 
-### Fix APK and Disk Setup
+The LAN IP prompt wants `10.10.1.1`. `10.10.1.0/24` is the network address and can't be given to a host.
 
-The installer hit DNS and repository problems during mirror selection and disk setup. Instead of fighting the wizard, I fixed the repositories directly.
+## Installing Alpine
+
+The live ISO logs in as `root` with no password. `setup-alpine` does the installation and asks for the permanent root password.
+
+### An address from the wrong network
+
+The first address Alpine got was `192.168.1.100`. That's my home range, so the VM was talking to the router and not to pfSense. The place to look is VM → Hardware → Network Device in Proxmox: the bridge has to be `vmbr1` and the VLAN tag empty. Then I asked for a new lease without rebooting:
+
+```sh
+udhcpc -i eth0
+ip a
+```
+
+This time it got the first address in the pool, `10.10.1.50`. That's the jumpbox address in the next parts of the series.
+
+If it still hadn't received one, my next step was to take DHCP out of the picture with a temporary manual IP:
+
+```sh
+ip link set eth0 up
+ip addr add 10.10.1.50/24 dev eth0
+ping -c 3 10.10.1.1
+ip addr del 10.10.1.50/24 dev eth0
+```
+
+If the ping answers, the network is fine and the DHCP settings are wrong. If it doesn't, the bridge or the VM's network settings are.
+
+### The mirror step and syslinux
+
+The installer couldn't fetch the mirror list:
+
+```text
+wget: bad address 'mirrors.alpinelinux.org'
+```
+
+`ping 8.8.8.8` and `nslookup google.com 8.8.8.8` worked, `ping google.com` didn't. The network was up but the DNS setting in `/etc/resolv.conf` wasn't sticking. I skipped the mirror step.
+
+Skipping it came back during the disk install:
+
+```text
+ERROR: unable to select packages:
+  syslinux (no such package):
+    required by: world[syslinux]
+```
+
+`syslinux` is the bootloader package, and without a working repository apk can't find it. `eth0` had also gone `DOWN` in the meantime. In order:
 
 ```sh
 ip link set eth0 up
@@ -94,211 +116,98 @@ apk update
 setup-disk -m sys /dev/sda
 ```
 
-After reboot, I brought the interface up and requested a new DHCP lease:
+In `setup-apkrepos`, `f` picks the fastest mirror. I answered `y` to the community repository, because `sudo` lives there. After booting from disk, network and DNS worked normally.
 
-```sh
-ip link set eth0 up
-udhcpc -i eth0
-ip a
-```
-
-Expected result:
-
-```text
-eth0 -> 10.10.1.50/24
-gateway -> 10.10.1.1
-```
-
-### Install Base Tools
+### Packages and an admin user
 
 ```sh
 apk add openssh sudo nano tmux curl
 apk upgrade
 rc-update add sshd
 service sshd start
-```
 
-Create a non-root admin user:
-
-```sh
 adduser admin
 addgroup admin wheel
 visudo
 ```
 
-In `visudo`, enable:
+In `visudo` I uncommented this line:
 
 ```text
-%wheel ALL=(ALL) ALL
+%wheel ALL=(ALL:ALL) ALL
 ```
 
 {{< slideshow >}}
-  {{< slide src="../part-1/img/alpine-visudo.png" caption="Granting sudo to the wheel group on Alpine." >}}
+  {{< slide src="../part-1/img/alpine-visudo.png" caption="sudo for the wheel group. The NOPASSWD line stays commented out." >}}
 {{< /slideshow >}}
 
-Validate:
+## Reaching the pfSense UI
 
-```sh
-ssh admin@10.10.1.50
-sudo whoami
-```
+My laptop is in `192.168.1.0/24` and the pfSense LAN is `10.10.1.0/24`. Four separate things had to be fixed before the UI would open.
 
-### Enable pfSense LAN DHCP
-
-From the pfSense console, I configured the LAN side:
-
-```text
-LAN IP:              10.10.1.1
-Subnet bit count:    24
-Upstream gateway:    empty
-DHCP server on LAN:  yes
-DHCP range start:    10.10.1.100
-DHCP range end:      10.10.1.200
-Web configurator:    HTTP for first access
-```
-
-The key detail is simple but important: `10.10.1.1` is the firewall's host IP. `10.10.1.0/24` is the network address, so it must not be assigned to pfSense.
-
----
-
-## Getting Into pfSense Web UI
-
-This was my first real troubleshooting chain in the lab. My laptop was on `192.168.1.0/24`, but the pfSense LAN was `10.10.1.0/24`. Nothing worked until I fixed all four layers.
-
-### 1. Add a Route from macOS
+**1. The laptop doesn't know the way.** I told macOS to use the pfSense WAN address as the gateway for `10.10.1.0/24`:
 
 ```sh
 sudo route -n add -net 10.10.1.0/24 192.168.1.87
 ```
 
-`192.168.1.87` was the pfSense WAN address in my lab.
-
-### 2. Disable WAN Private/Bogon Blocking
-
-pfSense assumes WAN is the internet. In my lab, WAN is also private RFC1918 space, so the default private and bogon block settings broke access.
-
-From pfSense shell:
+**2. pfSense drops private addresses on WAN.** It assumes WAN is the internet, where packets from `192.168.x.x` shouldn't exist. My WAN is my home network, so the protection was cutting me off too. That day I used `sed` to set `<blockpriv>` and `<blockbogons>` to `0` in `config.xml`. That isn't enough, because pfSense [checks whether the tag exists, not its value](https://github.com/pfsense/pfsense/blob/master/src/etc/inc/util.inc). Both lines have to go. In the pfSense shell (option 8 on the console), open the WAN section with `viconfig`, delete them, then reload the rules:
 
 ```sh
-sed -i '' 's|<blockpriv>1</blockpriv>|<blockpriv>0</blockpriv>|' /conf/config.xml
-sed -i '' 's|<blockbogons>1</blockbogons>|<blockbogons>0</blockbogons>|' /conf/config.xml
+viconfig
 /etc/rc.filter_configure
 ```
 
-### 3. Add a Temporary WAN Pass Rule
+**3. WAN has no pass rule.** pfSense denies everything arriving on WAN by default. That day I used `pfctl -f -` to load a single rule that allowed everything on WAN. It worked, but don't copy it. `pfctl -f` doesn't add a rule, it replaces the whole loaded ruleset with the file you give it. While that one line is loaded there are no other rules, NAT included, and WAN is open to anyone. The next config reload rebuilds the real rules from `config.xml` and wipes it. pfSense ships its own tool for this, and it opens only the path you need:
 
 ```sh
-echo "pass in quick on vtnet0 from any to any" | pfctl -f -
+easyrule pass wan tcp 192.168.1.40 10.10.1.50 22
 ```
 
-This rule is temporary. It disappears on firewall reload, so I used it only as a short bridge to reach the GUI.
+`easyrule` writes the rule to the config, so it survives a reload and you have to delete it from the UI when you're done. [Netgate's EasyRule page](https://docs.netgate.com/pfsense/en/latest/firewall/easyrule.html) covers the syntax. I haven't run this command on my own setup.
 
-### 4. Allow SSH Forwarding on Alpine
-
-If SSH forwarding fails with `administratively prohibited`, enable forwarding:
+**4. Alpine refuses port forwarding.** SSH connected but the tunnel said `channel 3: open failed: administratively prohibited`. On Alpine, `/etc/ssh/sshd_config` needs this line:
 
 ```text
 AllowTcpForwarding yes
-GatewayPorts yes
 ```
-
-Then:
 
 ```sh
-service sshd restart
+sudo service sshd restart
 ```
 
-### Working Tunnel
+I had also enabled `GatewayPorts yes` at the time. `ssh -L` doesn't need it, so leave it out.
+
+With all four in place the tunnel came up:
 
 ```sh
 ssh -L 8080:10.10.1.1:80 admin@10.10.1.50
+# http://localhost:8080
 ```
 
-Browser:
-
-```text
-http://localhost:8080
-```
+In the setup wizard I kept the default NTP server (`2.pfsense.pool.ntp.org`), checked that the two WAN blocks from step 2 were still off, and changed the default admin password.
 
 {{< slideshow >}}
-  {{< slide src="../part-1/img/wizard-01-general.png" caption="pfSense setup wizard: hostname, domain, and DNS settings." >}}
-  {{< slide src="../part-1/img/wizard-02-block-private.png" caption="Private/bogon blocking disabled on WAN because WAN is behind the home router in this lab." >}}
-  {{< slide src="../part-1/img/wizard-03-lan.png" caption="LAN remains 10.10.1.1/24." >}}
-  {{< slide src="../part-1/img/wizard-04-password.png" caption="Admin password changed during the wizard." >}}
+  {{< slide src="../part-1/img/wizard-01-general.png" caption="Hostname, domain and DNS servers." >}}
+  {{< slide src="../part-1/img/wizard-02-block-private.png" caption="Private and bogon blocking off on WAN." >}}
+  {{< slide src="../part-1/img/wizard-03-lan.png" caption="LAN stays 10.10.1.1/24." >}}
+  {{< slide src="../part-1/img/wizard-04-password.png" caption="Changing the admin password." >}}
 {{< /slideshow >}}
 
-After I reached the GUI, I replaced the temporary `pfctl` rule with a permanent WAN SSH allow rule for my laptop IP.
+Once I was in, I replaced the temporary fix with a permanent WAN rule: source only my MacBook (`192.168.1.40`), port only TCP/22. The destination stayed `Any`, so the MacBook can try SSH to any lab machine. I narrow the destinations in [Part 11]({{< ref "/homelab/part-11" >}}).
 
 {{< slideshow >}}
-  {{< slide src="../part-1/img/fw-wan-ssh-rule.png" caption="Permanent WAN rule: allow my MacBook to reach pfSense SSH." >}}
+  {{< slide src="../part-1/img/fw-wan-ssh-rule.png" caption="The permanent WAN rule: source 192.168.1.40, TCP/22, destination Any." >}}
 {{< /slideshow >}}
 
----
-
-## Problems I Hit
-
-**Alpine DNS failed during setup.** The installer changed resolver and repository files. I skipped the broken mirror step and fixed repositories after boot.
-
-**`setup-disk` could not find `syslinux`.** The APK repository was not properly configured. `setup-apkrepos` plus `apk update` fixed it.
-
-**pfSense GUI timed out.** The route, WAN private block, firewall rule, and SSH forwarding policy all had to be correct. The timeout did not tell me which layer was wrong.
-
-**SSH forwarding policy can block the tunnel.** If SSH returns `administratively prohibited`, the issue is usually Alpine `sshd_config`, not pfSense. `AllowTcpForwarding yes` fixed it.
-
----
-
-## What I Learned
-
-The jumpbox is not only a convenience. It is a repeatable access pattern: expose one narrow SSH path, then tunnel to internal systems only when needed.
-
-I also learned to troubleshoot reachability in layers. When the symptom is only "timeout," I check routing, firewall flags, firewall rules, and SSH forwarding separately instead of guessing.
-
----
-
-## Validation Evidence
+## Checks
 
 ```sh
 ssh admin@10.10.1.50
-sudo whoami
-ip a
+sudo whoami              # root
 ping -c 2 10.10.1.1
 ```
 
-Tunnel validation:
+SSH keys, disabling root login over SSH and fail2ban are not part of this post. They're still on my to-do list.
 
-```sh
-ssh -L 8080:10.10.1.1:80 admin@10.10.1.50
-```
-
-Expected browser result:
-
-```text
-http://localhost:8080 -> pfSense GUI
-```
-
----
-
-## What This Enables Next
-
-Now that pfSense is reachable from the GUI and Alpine is a stable internal access point, I can define the lab VLANs and start placing machines into purpose-built segments.
-
----
-
-## Quick Reference
-
-```sh
-setup-alpine
-setup-apkrepos
-apk update
-apk add openssh sudo nano tmux curl
-rc-update add sshd
-service sshd start
-```
-
-```sh
-ssh -L 8080:10.10.1.1:80 admin@10.10.1.50
-```
-
-```sh
-echo "pass in quick on vtnet0 from any to any" | pfctl -f -
-```
+In [Part 3]({{< ref "/homelab/part-3" >}}) I use the UI I can finally open to define the VLANs.

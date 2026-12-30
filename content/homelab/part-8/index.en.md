@@ -4,217 +4,155 @@ date: 2026-05-29T00:00:00+03:00
 draft: false
 build:
   list: local
-description: "I use Tailscale for remote access behind CGNAT, advertise the lab prefix from pfSense, fix stale routes, and add Proxmox out-of-band access."
+description: "My home connection is behind CGNAT, so port forwarding was out. pfSense became a Tailscale subnet router, and Proxmox got a second path that doesn't depend on pfSense."
 tags: ["homelab", "tailscale", "vpn", "cgnat", "pfsense", "proxmox", "remote-access"]
 ShowToc: true
 TocOpen: true
 ---
 
-In [Part 7]({{< ref "/homelab/part-7" >}}), I added Snort and T-Pot telemetry. Then a practical problem changed the order of the project: I needed to work remotely while the lab stayed at home.
+Before starting on the malware analysis segment I had something to solve. The server would stay at home while I was out of town, and I wanted to reach the lab from my phone's connection.
 
-I did not want to expose pfSense management to the public internet. Tailscale became the clean remote access layer.
-
----
-
-## What I Built
-
-```text
-pfSense:       Tailscale subnet router
-Advertised:    10.10.0.0/16
-Clients:       Mac and phone
-Recovery:      Tailscale also installed directly on Proxmox
-Inbound ports: none exposed to the internet
-```
-
-{{< slideshow >}}
-  {{< slide src="../part-4/img/tailscale-machines-subnet.png" caption="pfSense appears in Tailscale as a subnet router." >}}
-  {{< slide src="../part-4/img/tailscale-pfsense-rule.png" caption="The Tailscale interface rule controls forwarding into lab networks." >}}
-  {{< slide src="../part-4/img/tailscale-wazuh-mobile-test.png" caption="Wazuh reachable over Tailscale from outside the home network." >}}
-{{< /slideshow >}}
-
----
-
-## Why This Matters
-
-CGNAT makes inbound WireGuard or port forwarding painful or impossible. Tailscale keeps the lab private while still making it reachable from my own devices.
-
-The security rule is simple: no pfSense web UI, SSH, or Wazuh dashboard should be exposed to the public internet.
-
----
-
-## Topology Slice
+Exposing the pfSense UI or SSH to the internet wasn't an option. Bots find an open management port soon enough. That left a VPN: get inside the lab first, then reach everything from there.
 
 ```text
 Remote Mac / phone
        |
    Tailscale
        |
-pfSense tailscale0
+pfSense tailscale0 (subnet router)      Proxmox (own Tailscale node)
        |
 10.10.0.0/16 lab VLANs
 ```
 
-Proxmox also gets its own Tailscale node so I can recover the hypervisor even if the pfSense VM or subnet router breaks.
+## Why not WireGuard
 
----
-
-## Build Steps
-
-### Confirm CGNAT
-
-A public IP checker is not enough. The router WAN address is the source of truth.
+My first idea was a WireGuard server on pfSense. That needs a forwarded port on the router, and a forwarded port needs a public IP that belongs to me. The "what is my IP" sites showed a normal public address. The router's WAN page showed something else:
 
 ```text
-Public IP checker: normal-looking public IP
-Router WAN:        100.71.x.x
-Result:            CGNAT
+Router WAN:  100.71.x.x
+CGNAT:       100.64.0.0/10
 ```
 
-{{< slideshow >}}
-  {{< slide src="../part-4/img/tailscale-public-ip-check.png" caption="Public IP checker output." >}}
-  {{< slide src="../part-4/img/tailscale-router-wan-cgnat.png" caption="Router WAN address in the carrier-grade NAT range." >}}
-{{< /slideshow >}}
+`100.64.0.0/10` is the range carriers use for CGNAT. The address those sites show is the carrier's shared exit, and many subscribers sit behind it. Whatever port I open on my router, an incoming connection never gets to me. The place to check on your own line is the router's WAN address: if it starts between `100.64` and `100.127`, you're in the same position.
 
-### Install Tailscale on pfSense
+With Tailscale both ends connect outward, so no port has to be open. Personal use is free.
+
+## pfSense as a subnet router
+
+I didn't install Tailscale on every VM. I installed it on pfSense only and advertised the whole lab network through it.
 
 ```text
 System -> Package Manager -> Available Packages -> Tailscale -> Install
+VPN -> Tailscale -> Settings
+  Enable Tailscale:   checked
+  Advertised Routes:  10.10.0.0/16
 ```
 
-Because pfSense is headless, I used an auth key instead of the browser login flow.
+**The login screen hung.** pfSense said "a browser should open" and waited, but it has no browser. An auth key solves this: I generated one in the Tailscale admin console under **Settings → Keys → Generate auth key** and pasted it into **VPN → Tailscale → Authentication** on pfSense. The Mac and the phone got the app with the same account.
 
 {{< slideshow >}}
-  {{< slide src="../part-4/img/tailscale-package-search.png" caption="Installing the Tailscale package on pfSense." >}}
-  {{< slide src="../part-4/img/tailscale-auth-key.png" caption="Generating a Tailscale auth key." >}}
-  {{< slide src="../part-4/img/tailscale-pfsense-auth.png" caption="Authenticating pfSense to the tailnet." >}}
+  {{< slide src="../part-4/img/tailscale-public-ip-check.png" caption="Tailscale in the pfSense Package Manager." >}}
+  {{< slide src="../part-4/img/tailscale-router-wan-cgnat.png" caption="VPN → Tailscale → Settings with Enable Tailscale checked." >}}
+  {{< slide src="../part-4/img/tailscale-package-search.png" caption="Further down the same page, Advertised Routes: 10.10.0.0/16." >}}
+  {{< slide src="../part-4/img/tailscale-pfsense-auth.png" caption="A single-use auth key in the Tailscale admin console." >}}
+  {{< slide src="../part-4/img/tailscale-auth-key.png" caption="The pfSense page where the key goes, not connected yet." >}}
 {{< /slideshow >}}
 
-Advertised route:
+**The Mac couldn't see pfSense.** `tailscale ping 10.10.1.1` returned `no matching peer`. Advertising the route on pfSense isn't enough, it also has to be approved in the admin console under **Machines → pfsense → Edit route settings**. After the approval the route appeared.
 
-```text
-10.10.0.0/16
-```
+{{< slideshow >}}
+  {{< slide src="../part-4/img/tailscale-approve-route.png" caption="Approving the 10.10.0.0/16 route." >}}
+{{< /slideshow >}}
 
-### Approve and Accept Routes
-
-Advertising a route is not enough. I also need to approve it in the Tailscale admin console, and clients must accept it.
+**The old route got in the way.** In Part 2 and Part 5 I had told the Mac to use `192.168.1.87` as the gateway for `10.10` addresses. Away from home that address doesn't exist, and the traffic went nowhere. I looked at the table first:
 
 ```bash
-sudo tailscale set --accept-routes
 netstat -rn | grep 10.10
+route -n get 10.10.10.99
 ```
 
-Expected route:
-
-```text
-10.10/16 -> utun...
-```
-
-{{< slideshow >}}
-  {{< slide src="../part-4/img/tailscale-approve-route.png" caption="Approving the advertised lab subnet route." >}}
-  {{< slide src="../part-4/img/tailscale-route-table.png" caption="macOS route table now points 10.10/16 to Tailscale." >}}
-{{< /slideshow >}}
-
-### Remove Old Local Route
-
-My old home-only static route could conflict when I was away from home.
+If you set up the LaunchDaemon from Part 5, remove that first, or the old route returns at every boot. I move the file aside so I can bring it back:
 
 ```bash
-sudo route -n delete -net 10.10.1.0/24
+sudo launchctl unload /Library/LaunchDaemons/com.homelab.route.plist
+sudo mv -i /Library/LaunchDaemons/com.homelab.route.plist /Library/com.homelab.route.plist.disabled
+```
+
+Then I deleted the old entries that were still in the table and reconnected Tailscale. The line that goes through `utun` is Tailscale's own route, leave it alone:
+
+```bash
+sudo route -n delete -net 10.10.1.0/24 192.168.1.87
+sudo route -n delete -net 10.10.0.0/16 192.168.1.87
 sudo tailscale set --accept-routes
 sudo tailscale down && sudo tailscale up
+netstat -rn | grep 10.10
+# 10.10/16 -> utun...
 ```
 
-### Add pfSense Tailscale Firewall Rule
-
-The route worked before forwarding did. pfSense itself was reachable, but internal lab hosts were not reachable until I added a rule on the Tailscale interface.
+**pfSense answered, the machines behind it didn't.** `10.10.1.1` responded and Wazuh (`10.10.10.99`) didn't, so the tunnel itself was fine. Packets from the tailnet enter pfSense on the `tailscale0` interface, and that interface had no pass rule. I added one under **Firewall → Rules → Tailscale**:
 
 ```text
-Interface:    Tailscale
 Action:       Pass
 Protocol:     Any
 Source:       100.64.0.0/10
 Destination:  10.10.0.0/16
 ```
 
+This rule opens the whole lab to every device in the tailnet. In [Part 11]({{< ref "/homelab/part-11" >}}) I cut it down to the MacBook and a few destinations.
+
+## Testing from outside for real
+
+A test from the home Wi-Fi doesn't show anything. I put the Mac on my phone's hotspot and tried from there:
+
+```bash
+tailscale ping 10.10.1.1
+ping -c 3 10.10.10.99
+nc -vz 10.10.10.99 443
+```
+
+`tailscale ping` gets its answer from pfSense (`pong from pfsense`) whichever lab address you give it, so it says nothing about the machine behind it. For that I use plain `ping` and `nc`. With no port open anywhere, the pfSense, Wazuh and T-Pot UIs and SSH to the jumpbox all worked.
+
 {{< slideshow >}}
-  {{< slide src="../part-4/img/tailscale-pfsense-rule.png" caption="pfSense rule allowing tailnet traffic into lab networks." >}}
+  {{< slide src="../part-4/img/tailscale-pfsense-rule.png" caption="The pfSense login page from the hotspot." >}}
+  {{< slide src="../part-4/img/tailscale-wazuh-mobile-test.png" caption="The Wazuh login page from the hotspot." >}}
 {{< /slideshow >}}
 
-### Add Proxmox Out-of-Band Access
+## A separate path to Proxmox
 
-pfSense is a VM. If I break pfSense, I lose the subnet router. So I also install Tailscale directly on Proxmox.
+In this setup all access goes through pfSense, and pfSense is a VM. If I write a bad firewall rule or the VM goes down, I'm locked out of the lab. I'd also be locked out of Proxmox, which I need to fix it, because Proxmox lives on the home network (`192.168.1.10`) and the `10.10.0.0/16` I advertise doesn't cover it.
+
+So I installed Tailscale on the Proxmox host as well:
 
 ```bash
 curl -fsSL https://tailscale.com/install.sh | sh
 tailscale up
 ```
 
-Access:
+`tailscale up` prints a login URL, which I opened and approved on the laptop. Proxmox is now in the tailnet with its own `100.x.y.z` address and stays reachable with pfSense down:
 
 ```text
 https://100.x.y.z:8006
 ssh root@100.x.y.z
 ```
 
----
+{{< slideshow >}}
+  {{< slide src="../part-4/img/tailscale-route-table.png" caption="The Proxmox UI on its own tailnet address." >}}
+  {{< slide src="../part-4/img/tailscale-machines-subnet.png" caption="Four devices in the tailnet: pfSense, Mac, Proxmox and phone." >}}
+{{< /slideshow >}}
 
-## Problems I Hit
+The web UI opened right away but SSH didn't connect. I had made two mistakes. The `proxmox` alias in `~/.ssh/config` still pointed to the old home IP. I had also tried the address through the jumpbox (`ssh -J`), and that hung, because the jumpbox has no Tailscale and doesn't know the `100.x` address. Tailnet addresses are reached directly:
 
-**Public IP looked normal, but WAN was CGNAT.** The router WAN address proved inbound port forwarding was not reliable.
-
-**Route advertised but not used.** I had to approve it in the admin console and enable route acceptance on the client.
-
-**pfSense was reachable, internal hosts were not.** That meant routing was working, but pfSense firewall forwarding from `tailscale0` was missing.
-
-**pfSense as subnet router is not enough for recovery.** Proxmox needed its own Tailscale node.
-
----
-
-## What I Learned
-
-Remote access has to be part of the architecture, not a temporary hole in the firewall. Tailscale gives me management access without public inbound exposure, but pfSense still controls forwarding into the lab.
-
-I also learned to separate route problems from firewall problems: if pfSense opens but Wazuh does not, the subnet route exists and the forwarding rule is likely missing.
-
----
-
-## Validation Evidence
-
-From mobile data:
-
-```bash
-netstat -rn | grep 10.10
-tailscale ping 10.10.1.1
-ping -c 3 10.10.10.99
-nc -vz 10.10.10.99 443
+```sshconfig
+Host proxmox
+    HostName 100.x.y.z
+    User root
+    ProxyJump none
 ```
 
-Service checks:
+## Keys that expire
 
-```text
-https://10.10.1.1       -> pfSense
-https://10.10.10.99     -> Wazuh
-ssh admin@10.10.1.50    -> jumpbox
-```
+Tailscale has two separate lifetimes. The auth key I pasted into pfSense is only used for the first registration, and a connected device survives its expiry. The one to watch is the node key: it [expires after 180 days by default](https://tailscale.com/kb/1028/key-expiry), and the device then drops out of the tailnet until someone logs it in again. If pfSense and Proxmox both drop while I'm away, the lab is closed to me.
 
----
+In the admin console, under **Machines**, the menu of each device has **Disable key expiry**. Tailscale suggests it for subnet routers.
 
-## What This Enables Next
-
-With remote access solved, I can continue building heavier lab segments without being physically next to the machine: malware analysis, Windows domain services, and later firewall hardening.
-
----
-
-## Quick Reference
-
-```bash
-sudo tailscale set --accept-routes
-netstat -rn | grep 10.10
-sudo route -n delete -net 10.10.1.0/24
-```
-
-```text
-pfSense Tailscale rule:
-Source 100.64.0.0/10 -> Destination 10.10.0.0/16 -> Pass
-```
+I can now work without being at home. In [Part 9]({{< ref "/homelab/part-9" >}}) I build the segment that isn't supposed to reach anything.

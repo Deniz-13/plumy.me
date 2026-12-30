@@ -4,74 +4,45 @@ date: 2026-05-19
 draft: false
 build:
   list: local
-description: "Proxmox, VLAN-aware internal bridge ve pfSense firewall VM ile lab'in temelini kurdum."
+description: "Proxmox kurulumu sonrası düzeltmeler, dışarıya bağlı olmayan bir internal bridge ve lab'in bütün trafiğini taşıyacak pfSense VM'i."
 tags: ["homelab", "proxmox", "pfsense", "networking", "virtualization"]
 ShowToc: true
 TocOpen: true
 ---
 
-Bu ilk bölümde lab'in temelini kurdum: tek bir Proxmox node, bir internal VLAN-aware bridge ve bütün lab network'lerinin önünde duracak pfSense firewall/router.
+Elimde tek bir fiziksel makine var ve üzerinde Proxmox çalışıyor. Windows, Docker, Wazuh, Kali ve honeypot'un hepsi bu makineye VM olarak gelecek. Onlardan önce ağı kurdum: lab için ayrı bir bridge ve o bridge ile ev ağı arasında duran bir pfSense.
 
-Burada özellikle servis kurmadım. Önce ağ temelinin doğru olduğundan emin olmak istedim. Windows, Docker, Wazuh, Kali, honeypot ve malware-analysis makineleri daha sonra bu temelin üstüne gelecek.
-
----
-
-## Ne İnşa Ettim?
-
-```text
-Physical host:  homelab
-Hypervisor:     Proxmox VE
-Firewall VM:    prod-firewall
-WAN bridge:     vmbr0 -> home LAN / upstream router
-LAN bridge:     vmbr1 -> internal lab bridge, VLAN-aware, no physical uplink
-pfSense WAN:    vtnet0 -> 192.168.1.87/24
-pfSense LAN:    vtnet1 -> 10.10.1.1/24
-```
-
-{{< slideshow >}}
-  {{< slide src="img/topology.png" caption="Lab'in hedef topolojisi: pfSense merkezde, her ana fonksiyon kendi VLAN'ına ayrılacak." >}}
-  {{< slide src="img/pfsense-console-menu.png" caption="İlk boot sonrası pfSense: WAN vtnet0, LAN vtnet1." >}}
-{{< /slideshow >}}
-
----
-
-## Neden Önemli?
-
-Bu firewall VM, projenin ana kontrol noktası. Bundan sonra kuracağım her şey şu varsayımlara dayanıyor:
-
-- VM'ler doğrudan home router'a çıkmamalı;
-- internal trafik pfSense üzerinden geçmeli;
-- Proxmox, internal bridge üzerinde IP almamalı;
-- ileride ekleyeceğim VLAN'lar `vmbr1` üzerinde temiz taşınmalı.
-
-Bu ayrım önemli. Aksi halde elimde sadece birkaç VM olurdu. Bu yapıyla ise her network'ün görevi belli olan segmentli bir lab kurmaya başlıyorum.
-
----
-
-## Topoloji Kesiti
+Bu bölüm bittiğinde lab'de tek VM var, o da firewall.
 
 ```text
 Internet / home router
         |
-      vmbr0
+      vmbr0                         192.168.1.0/24
         |
-  pfSense WAN
-  pfSense LAN
+  pfSense WAN   vtnet0              192.168.1.87/24
+  pfSense LAN   vtnet1              10.10.1.1/24
         |
-      vmbr1  (VLAN-aware, no bridge port, no Proxmox IP)
+      vmbr1     VLAN-aware, no bridge port, no Proxmox IP
         |
  future lab VLANs
 ```
 
-Buradaki en önemli karar `vmbr1` tarafında. Bu bridge'in fiziksel portu yok ve Proxmox üzerinde IP almıyor. Böylece Proxmox management tarafını lab segmentlerinin dışında tutuyorum.
+{{< slideshow >}}
+  {{< slide src="img/topology-initial-sketch.png" caption="İlk taslak. Metasploitable ve VLAN numaraları henüz yok." >}}
+  {{< slide src="img/topology.png" caption="Hedef topoloji: pfSense ortada, her iş kendi VLAN'ında." >}}
+{{< /slideshow >}}
 
----
+## Proxmox'ta ilk giriş ve repo ayarı
 
-## Kurulum Adımları
+Kurulumdan sonra web arayüzüne giremedim, `Login Failed` aldım. Kullanıcı adı alanına hostname'i yazıyordum. Doğrusu `root` kullanıcısı, `Linux PAM standard authentication` realm'i ve kurulumda belirlenen root parolası.
 
-### Proxmox Repo Düzeltmesi
+İkinci takılma `apt-get update` sırasında geldi:
 
-İlk olarak Proxmox repository ayarlarını düzelttim. Lisanssız kurulumda enterprise repo update hatası çıkarabiliyor. Bu yüzden enterprise/Ceph repo'larını kapatıp no-subscription repo'ya geçtim.
+```text
+TASK ERROR: command 'apt-get update' failed: exit code 100
+```
+
+Proxmox varsayılan olarak ücretli enterprise repo'sunu kullanıyor, aboneliğim olmadığı için erişim reddediliyordu. Enterprise ve Ceph repo'larını kapatıp no-subscription repo'sunu ekledim. Benim kurulumum Proxmox 9 (trixie):
 
 ```bash
 sed -i 's/^/#/' /etc/apt/sources.list.d/pve-enterprise.sources
@@ -83,7 +54,7 @@ echo "deb http://download.proxmox.com/debian/pve trixie pve-no-subscription" \
 apt update && apt dist-upgrade -y
 ```
 
-Proxmox 8 için repo dosyaları `.list` olabilir:
+Proxmox 8'de (bookworm) repo dosyaları `.list` uzantılı:
 
 ```bash
 sed -i 's/^deb/#deb/' /etc/apt/sources.list.d/pve-enterprise.list
@@ -95,16 +66,11 @@ echo "deb http://download.proxmox.com/debian/pve bookworm pve-no-subscription" \
 apt update && apt dist-upgrade -y
 ```
 
-Opsiyonel subscription popup patch:
+Her girişte çıkan "No valid subscription" penceresi hiçbir şeyi engellemiyor, **OK** deyip geçebilirsin.
 
-```bash
-sed -i.bak "s/NotFound/Active/g" /usr/share/perl5/PVE/API2/Subscription.pm
-systemctl restart pveproxy
-```
+## Lab için ayrı bridge
 
-### Internal Bridge
-
-Proxmox web arayüzünde internal lab bridge'i bu şekilde oluşturdum:
+Proxmox kurulumda `vmbr0`'ı fiziksel ağ kartına bağlıyor, yani ev ağıma. Lab makinelerini oraya koymadım. `vmbr1` adında ikinci bir bridge açtım:
 
 ```text
 System -> Network -> Create -> Linux Bridge
@@ -115,90 +81,84 @@ VLAN aware:    enabled
 Comment:       LAB LAN
 ```
 
-{{< slideshow >}}
-  {{< slide src="img/bridge-01-overview.png" caption="Lab bridge oluşturulmadan önce Proxmox network görünümü." >}}
-  {{< slide src="img/bridge-03-create.png" caption="IP'siz, portsuz ve VLAN-aware vmbr1 oluşturuluyor." >}}
-{{< /slideshow >}}
-
-### pfSense VM
-
-Sonra `prod-firewall` isimli pfSense VM'ini oluşturdum.
-
-```text
-VM ID:     101
-Name:      prod-firewall
-CPU:       2 cores
-RAM:       2 GB
-Disk:      32 GB, local-zfs
-NIC 1:     vmbr0, VirtIO -> WAN
-NIC 2:     vmbr1, VirtIO -> LAN
-```
+Boş bıraktığım iki alanın ikisi de bilerek boş. Bridge port olmayınca `vmbr1`'den fiziksel ağa doğrudan çıkış olmuyor. IP vermeyince de Proxmox host'un lab tarafında bir adresi kalmıyor. Burada IP olsaydı lab'deki her VM hypervisor'a ulaşmayı deneyebilirdi. VLAN aware seçeneği Part 3'teki tag'ler için gerekli.
 
 {{< slideshow >}}
-  {{< slide src="img/pfsense-vm-01-general.png" caption="pfSense VM: ID 101, prod-firewall." >}}
-  {{< slide src="img/pfsense-vm-07-network.png" caption="İlk NIC vmbr0 üzerinde, WAN olacak." >}}
-  {{< slide src="img/bridge-02-add-nic.png" caption="İkinci NIC vmbr1 üzerinde, LAN olacak." >}}
+  {{< slide src="img/bridge-01-overview.png" caption="Başlangıç: yalnız nic0 ve ona bağlı vmbr0 var." >}}
+  {{< slide src="img/bridge-03-create.png" caption="vmbr1 oluşturuluyor: IP yok, bridge port yok, VLAN aware açık." >}}
 {{< /slideshow >}}
 
-### pfSense Kurulumu
+## pfSense VM
 
-pfSense installer tarafında çoğu seçeneği varsayılan bıraktım:
+| Özellik | Değer |
+| --- | --- |
+| VM ID / ad | 101 / prod-firewall |
+| CPU | 2 çekirdek |
+| RAM | 2 GB |
+| Disk | 32 GB, local-zfs |
+| 1. NIC | vmbr0, VirtIO (WAN) |
+| 2. NIC | vmbr1, VirtIO (LAN) |
+
+VM sihirbazı tek NIC ekliyor. İkincisini VM oluştuktan sonra Hardware sekmesinden ekledim. Sıra önemli: ilk eklenen NIC pfSense'te `vtnet0`, ikincisi `vtnet1` oluyor.
+
+{{< slideshow >}}
+  {{< slide src="img/pfsense-vm-01-general.png" caption="VM ID 101, ad prod-firewall." >}}
+  {{< slide src="img/pfsense-vm-02-os.png" caption="Netgate installer ISO'su seçiliyor." >}}
+  {{< slide src="img/pfsense-vm-03-system.png" caption="Disk: local-zfs üzerinde 32 GB." >}}
+  {{< slide src="img/pfsense-vm-04-disks.png" caption="CPU: 1 socket, 2 çekirdek." >}}
+  {{< slide src="img/pfsense-vm-05-cpu.png" caption="RAM: 2048 MB." >}}
+  {{< slide src="img/pfsense-vm-06-memory.png" caption="İlk NIC vmbr0 üzerinde, bu WAN olacak." >}}
+  {{< slide src="img/pfsense-vm-07-network.png" caption="Oluşturmadan önceki özet." >}}
+  {{< slide src="img/bridge-02-add-nic.png" caption="Hardware sekmesinden ikinci NIC ekleniyor, vmbr1 LAN olacak." >}}
+{{< /slideshow >}}
+
+## pfSense kurulumu
+
+Installer'da çoğu şeyi varsayılan bıraktım. Abonelik sorusunda **Install CE** seçtim, dosya sistemi ZFS, tek disk olduğu için havuz tipi Stripe.
 
 ```text
-Install mode:      Install
+Edition:           pfSense CE 2.8.1
 Filesystem:        ZFS
 Pool type:         Stripe
 Partition scheme:  GPT
-WAN:               vtnet0
+WAN:               vtnet0 (DHCP)
 LAN:               vtnet1
 ```
 
 {{< slideshow >}}
-  {{< slide src="img/pfsense-install-02.png" caption="pfSense installer başlangıcı." >}}
-  {{< slide src="img/pfsense-install-04.png" caption="Auto ZFS seçimi." >}}
-  {{< slide src="img/pfsense-install-08-iface.png" caption="WAN vtnet0, LAN vtnet1 olarak atanıyor." >}}
-  {{< slide src="img/pfsense-install-16.png" caption="Kurulum tamamlandı, reboot." >}}
+  {{< slide src="img/pfsense-install-01-copyright.png" caption="Netgate Installer lisans ekranı." >}}
+  {{< slide src="img/pfsense-install-02.png" caption="Install pfSense seçiliyor." >}}
+  {{< slide src="img/pfsense-install-03.png" caption="Kurulum paketleri ağdan indirileceği için önce ağ ayarı isteniyor." >}}
+  {{< slide src="img/pfsense-install-04.png" caption="WAN için vtnet0." >}}
+  {{< slide src="img/pfsense-install-05.png" caption="WAN adresini DHCP ile alıyor." >}}
+  {{< slide src="img/pfsense-install-06.png" caption="LAN için vtnet1." >}}
+  {{< slide src="img/pfsense-install-07.png" caption="LAN varsayılanı 192.168.1.1/24. Ev ağımla aynı aralık, kurulumdan sonra değişecek." >}}
+  {{< slide src="img/pfsense-install-08-iface.png" caption="Atamaların özeti: LAN vtnet1, WAN vtnet0." >}}
+  {{< slide src="img/pfsense-install-09.png" caption="Plus aboneliği yok, Install CE." >}}
+  {{< slide src="img/pfsense-install-10.png" caption="ZFS ve GPT." >}}
+  {{< slide src="img/pfsense-install-11.png" caption="Tek disk, Stripe." >}}
+  {{< slide src="img/pfsense-install-12-disk.png" caption="32 GB'lık da0 seçiliyor." >}}
+  {{< slide src="img/pfsense-install-13.png" caption="Diskin silineceğine dair onay." >}}
+  {{< slide src="img/pfsense-install-14-version.png" caption="Sürüm: 2.8.1." >}}
+  {{< slide src="img/pfsense-install-15-post.png" caption="Ağ ayarları kurulan sisteme aktarıldı." >}}
+  {{< slide src="img/pfsense-install-16.png" caption="Kurulum bitti, reboot." >}}
 {{< /slideshow >}}
 
-İlk boot sonrası pfSense console üzerinden LAN tarafını ayarladım:
+Installer LAN'a `192.168.1.1/24` vermişti. Ev ağım da `192.168.1.0/24`, yani WAN ile LAN aynı aralığa düşüyordu. İlk boot'tan sonra console menüsünden `2) Set interface(s) IP address` ile LAN'ı değiştirdim:
 
 ```text
 LAN IPv4 address: 10.10.1.1
 Subnet:           24
 Gateway on LAN:   empty
-DHCP on LAN:      later
 ```
 
----
+{{< slideshow >}}
+  {{< slide src="img/pfsense-console-menu.png" caption="LAN değiştikten sonra console: WAN 192.168.1.87/24, LAN 10.10.1.1/24." >}}
+{{< /slideshow >}}
 
-## Karşılaştığım Problemler
+## Kontrol
 
-**Proxmox update hatası.** Enterprise repo açık olduğu için update başarısız oluyordu. Enterprise/Ceph repo'larını kapatıp no-subscription repo ekleyerek çözdüm.
-
-**Internal bridge'e IP vermemek gerekiyor.** `vmbr1` IP alırsa Proxmox host lab içinden erişilebilir hale geliyor. Bu da kurmak istediğim izolasyonu zayıflatıyor.
-
-**NIC sırası önemli.** İlk eklediğim NIC `vtnet0`, ikinci eklediğim NIC `vtnet1` oldu. Devam etmeden önce bunu pfSense console üzerinden doğruladım.
-
----
-
-## Ne Öğrendim?
-
-Virtual firewall kurarken meselenin sadece "iki NIC eklemek" olmadığını gördüm. Asıl mesele hangi yolun kime ait olduğunu netleştirmek. `vmbr0` dış yol, `vmbr1` iç yol, pfSense de bu iki yol arasındaki tek router.
-
-Proxmox bridge'leri dikkatsiz kullanılırsa güvenlik sınırlarını bulanıklaştırabiliyor. Bu yüzden `vmbr1` üzerinde IP bırakmadım. Böyle yapınca topoloji hem daha okunur hem de ileride genişletmesi daha güvenli oldu.
-
----
-
-## Doğrulama Kanıtı
-
-Bu temel sağlıklıysa şunlar doğru olmalı:
-
-```text
-Proxmox no-subscription repo ile update alıyor.
-vmbr1 var, VLAN-aware ve IP'siz.
-pfSense WAN=vtnet0, LAN=vtnet1 ile boot ediyor.
-pfSense LAN 10.10.1.1/24.
-```
+Proxmox tarafında baktıklarım:
 
 ```bash
 pveversion
@@ -206,34 +166,6 @@ ip addr show vmbr1
 qm config 101
 ```
 
-pfSense console:
+`vmbr1` çıktısında `inet` satırı olmamalı. `qm config 101` içinde `net0` satırı `vmbr0`'ı, `net1` satırı `vmbr1`'i göstermeli.
 
-```text
-Option 1 - Assign Interfaces
-Option 2 - Set interface(s) IP address
-```
-
----
-
-## Sırada Ne Var?
-
-Sıradaki adımda LAN tarafına küçük bir Alpine jumpbox koyacağım. Onu pfSense'e ve daha sonra lab içindeki diğer sistemlere kontrollü giriş noktası olarak kullanacağım.
-
----
-
-## Hızlı Referans
-
-```text
-vmbr0 -> upstream/home network
-vmbr1 -> internal lab bridge, VLAN-aware, no physical uplink, no Proxmox IP
-pfSense vtnet0 -> WAN
-pfSense vtnet1 -> LAN
-pfSense LAN IP -> 10.10.1.1/24
-```
-
-```bash
-sed -i 's/^/#/' /etc/apt/sources.list.d/pve-enterprise.sources
-sed -i 's/^/#/' /etc/apt/sources.list.d/ceph.sources
-echo "deb http://download.proxmox.com/debian/pve trixie pve-no-subscription" >> /etc/apt/sources.list
-apt update && apt dist-upgrade -y
-```
+LAN tarafında henüz kimse yok, bu yüzden pfSense'in web arayüzüne de giremiyorum. [Part 2]({{< ref "/homelab/part-2" >}})'de oraya küçük bir Alpine VM koyup arayüze onun üzerinden ulaşıyorum.

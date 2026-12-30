@@ -4,77 +4,51 @@ date: 2026-05-31T00:00:00+03:00
 draft: false
 build:
   list: local
-description: "Windows Server 2022 ile domain controller, DNS/DHCP, pfSense DHCP relay ve Windows client domain join kurdum."
+description: "Windows Server 2022 ile ad.plumy.lab domain'ini kurdum, DHCP'yi pfSense'ten Windows'a taşıdım, ilk client'ı domain'e aldım ve iki Windows makineye Wazuh agent ekledim."
 tags: ["homelab", "active-directory", "windows-server", "dns", "dhcp", "pfsense", "vlan"]
 ShowToc: true
 TocOpen: true
 ---
 
-[Part 9]({{< ref "/homelab/part-9" >}}) ile malware-analysis segmentini kurmuştum. Bu bölümde Windows identity katmanını ekledim: AD DS, DNS, DHCP ve ilk domain-joined client.
+Şu ana kadar lab'de Windows tarafı yoktu. Şirket ağlarında ise kullanıcılar, parolalar ve yetkiler çoğunlukla Active Directory'de duruyor. Saldırı ve tespit denemelerinin gerçeğe benzemesi için bir domain lazım.
 
-Bu bölüm Sysmon, Wazuh Windows agent, Atomic Red Team, Group Policy ve detection engineering için temel hazırladı.
-
----
-
-## Ne İnşa Ettim?
+Bu bölümde bir domain controller kuruyorum, DNS ve DHCP'yi ona veriyorum ve bir Windows client'ı domain'e alıyorum.
 
 ```text
-Server:       Windows Server 2022 Desktop Experience
-VM name:      prod-winserver
-VLAN:         20 / DEFENCE
-IP:           10.10.20.20/24
-Gateway:      10.10.20.1
-Domain:       ad.plumy.lab
-NetBIOS:      AD
-Roles:        AD DS, DNS, DHCP
-Client VLAN:  60 / CLIENT
-Client test:  domain join and ad\plumy login
-Telemetry:    Wazuh agent on DC and client
+VLAN 20 MANAGEMENT   prod-winserver 10.10.20.20  (AD DS, DNS, DHCP)
+VLAN 60 CLIENT       client1        10.10.60.100 (DHCP)
+pfSense              routing + DHCP relay -> 10.10.20.20
 ```
 
-{{< slideshow >}}
-  {{< slide src="../part-6/img/winserver-vm-confirm.png" caption="Windows Server VM VLAN 20 üzerinde." >}}
-  {{< slide src="../part-6/img/client-domain-whoami.png" caption="Domain login doğrulandı: ad\\plumy." >}}
-{{< /slideshow >}}
+## Windows Server
 
----
+| Özellik | Değer |
+| --- | --- |
+| VM ID / ad | 108 / prod-winserver |
+| İşletim sistemi | Windows Server 2022 Standard Evaluation |
+| CPU | 2 vCPU (2 socket × 1 çekirdek) |
+| RAM | 4 GB |
+| Disk | 128 GB |
+| Firmware | UEFI, q35 |
+| Network | vmbr1, VLAN 20 |
+| IP | 10.10.20.20 (statik) |
 
-## Neden Önemli?
+Kurulumda **Desktop Experience** seçeneğini aldım. Server Core daha az yer kaplıyor ama her şeyi komutla yaptırıyor. AD'yi ilk kez öğrenirken Server Manager'ı ve DNS, DHCP pencerelerini görmek istedim.
 
-Active Directory lab'e daha gerçekçi Windows davranışı ekledi: domain user, privileged account, DNS discovery, Group Policy, logon event ve endpoint yönetimi.
-
-Benim için amaç sadece AD kurmak değildi. Detection ve investigation tarafında daha gerçekçi bağlam üreten bir Windows ortamı kurmak istedim.
-
----
-
-## Topoloji Kesiti
-
-```text
-DEFENCE VLAN 20
-  |-- Windows Server / DC / DNS / DHCP: 10.10.20.20
-
-CLIENT VLAN 60
-  |-- Windows client: DHCP lease 10.10.60.100
-
-pfSense
-  |-- routes VLANs
-  |-- relays DHCP to 10.10.20.20
-```
-
----
-
-## Kurulum Adımları
-
-### Windows Server Desktop Experience
-
-AD öğrenmek için Desktop Experience seçtim. Server Core daha temiz olabilir, ama öğrenme aşamasında Server Manager, DNS Manager, DHCP Manager ve ADUC gibi GUI araçları bana daha iyi feedback verdi.
+Disk sürücüsü için VirtIO ISO'sundan `amd64\2k22\viostor.inf` dosyasını gösterdim.
 
 {{< slideshow >}}
-  {{< slide src="../part-6/img/windows-server-desktop-experience.png" caption="Windows Server 2022 Desktop Experience seçildi." >}}
-  {{< slide src="../part-6/img/add-roles-installation-type.png" caption="Role-based or feature-based installation." >}}
+  {{< slide src="img/winserver-vm-confirm-upper.png" caption="VM özeti, üst yarı: 2 vCPU, UEFI." >}}
+  {{< slide src="../part-6/img/winserver-vm-confirm.png" caption="VM özeti, alt yarı: 4 GB RAM, VLAN 20." >}}
+  {{< slide src="../part-6/img/windows-server-desktop-experience.png" caption="Standard Evaluation, Desktop Experience." >}}
+  {{< slide src="img/winserver-virtio-driver.png" caption="Windows Server 2022 için VirtIO disk sürücüsü." >}}
+  {{< slide src="img/winserver-disk-partitions.png" caption="128 GB diskteki bölümler." >}}
+  {{< slide src="img/winserver-first-logon.png" caption="İlk giriş, Administrator." >}}
 {{< /slideshow >}}
 
-Server'a static IP verdim:
+Rolleri kurmadan önce statik IP verip makineyi yeniden başlattım. Domain'deki herkes bu adrese bakacak, sonradan değişmesi dert olur.
+
+DNS alanı iki aşamalı. Sunucuda daha DNS rolü yokken internete çıkabilmesi için `1.1.1.1` ve `8.8.8.8` yazdım. Rol kurulduktan sonra kendi adresine bakması gerekiyor:
 
 ```text
 IP address: 10.10.20.20
@@ -83,195 +57,78 @@ Gateway:    10.10.20.1
 DNS:        10.10.20.20
 ```
 
-VirtIO storage driver: `amd64\2k22\viostor.inf`.
-
-### AD DS ve DNS
-
-```text
-Active Directory Domain Services
-DNS Server
-Management tools
-```
-
-Yeni forest:
-
-```text
-Root domain name: ad.plumy.lab
-NetBIOS:          AD
-```
-
 {{< slideshow >}}
-  {{< slide src="../part-6/img/promote-domain-controller.png" caption="Server domain controller'a promote ediliyor." >}}
-  {{< slide src="../part-6/img/ad-new-forest.png" caption="ad.plumy.lab forest oluşturuluyor." >}}
-  {{< slide src="../part-6/img/ad-dc-options.png" caption="DNS ve Global Catalog enabled." >}}
-  {{< slide src="../part-6/img/dns-role-online.png" caption="DNS role online." >}}
+  {{< slide src="img/winserver-static-ip-before-ad.png" caption="Statik IP. DNS bu aşamada hâlâ 1.1.1.1 ve 8.8.8.8." >}}
 {{< /slideshow >}}
 
-DNS delegation warning bu lab için normal. `ad.plumy.lab` için parent public zone olmadığı için bu uyarıyı bekliyordum.
+## Active Directory ve DNS
 
-### Kullanıcıları Oluşturma
-
-Domain içinde günlük logon için normal kullanıcı, ayrıcalıklı işler için ayrı admin hesabı oluşturdum.
+Server Manager'da **Add Roles and Features** ile AD DS ve DNS Server rollerini kurdum, sunucuyu yeniden başlattım. Rol kurulunca domain oluşmuyor, bunun için bildirimlerdeki **Promote this server to a domain controller** bağlantısından geçmek gerekiyor.
 
 ```text
-Normal user:       workstation logon ve testler
-Admin account:     join, AD değişiklikleri, privileged actions
-Built-in admin:    günlük işlerde kullanılmıyor
+Add a new forest
+Root domain name:  ad.plumy.lab
+NetBIOS name:      AD
+Options:           DNS server, Global Catalog
 ```
 
-Bu ayrım sonraki Wazuh/Sysmon event'lerinde kimin hangi işlemi yaptığını okumayı kolaylaştıracak.
-
-### DHCP
-
-DHCP role sonrası AD authorization adımını tamamladım. Böylece DHCP server domain içinde yetkili hale geldi.
+Sihirbaz DNS delegation uyarısı veriyor. `plumy.lab` internette kayıtlı bir alan adı olmadığı için üst bölgede kayıt bulamıyor, bu lab'de sorun değil. Yükseltme bitince bir kez daha yeniden başlattım.
 
 {{< slideshow >}}
-  {{< slide src="../part-6/img/dhcp-post-deploy-config.png" caption="DHCP Server AD içinde authorize ediliyor." >}}
+  {{< slide src="../part-6/img/add-roles-installation-type.png" caption="Role-based installation." >}}
+  {{< slide src="img/ad-destination-server.png" caption="Hedef sunucu 10.10.20.20." >}}
+  {{< slide src="img/ad-role-selection.png" caption="AD DS ve DNS Server seçiliyor." >}}
+  {{< slide src="../part-6/img/promote-domain-controller.png" caption="Domain controller'a yükseltme bağlantısı." >}}
+  {{< slide src="../part-6/img/ad-new-forest.png" caption="Yeni forest: ad.plumy.lab." >}}
+  {{< slide src="../part-6/img/ad-dc-options.png" caption="DNS ve Global Catalog işaretli." >}}
+  {{< slide src="img/ad-netbios-name.png" caption="NetBIOS adı AD." >}}
+  {{< slide src="img/ad-role-online.png" caption="Yeniden başlatmadan sonra AD DS online." >}}
+  {{< slide src="../part-6/img/dns-role-online.png" caption="DNS online." >}}
 {{< /slideshow >}}
 
-Scope pattern:
+### Kullanıcılar
+
+**Active Directory Users and Computers**'ta iki hesap açtım. `plumy` normal kullanıcı, client'ta onunla oturum açıyorum. `pAdmin` Domain Admins grubunda, domain'de bir şey değiştirirken onu kullanıyorum. Sonradan Wazuh'ta bir kayda baktığımda, işi hangi hesapla yaptığım belli olacak.
+
+`plumy` için "Password never expires" seçtim. Lab'de parola yenilemekle uğraşmak istemedim, gerçek bir ortamda yapılacak şey değil.
+
+{{< slideshow >}}
+  {{< slide src="img/ad-user-new.png" caption="New → User." >}}
+  {{< slide src="img/ad-user-plumy.png" caption="Normal kullanıcı plumy." >}}
+  {{< slide src="img/ad-user-password-never-expires.png" caption="Password never expires işaretli." >}}
+  {{< slide src="img/ad-user-padmin.png" caption="Yönetim hesabı pAdmin." >}}
+  {{< slide src="img/ad-user-domain-admins.png" caption="pAdmin, Domain Admins grubuna ekleniyor." >}}
+{{< /slideshow >}}
+
+## DHCP'yi pfSense'ten almak
+
+[Part 3]({{< ref "/homelab/part-3" >}})'ten beri adresleri pfSense dağıtıyordu. Domain'deki client'ların DNS olarak DC'yi kullanması gerekiyor. Adresi ve DNS'i aynı yerden vermek için DHCP'yi de Windows Server'a taşıdım.
+
+DHCP Server rolünü kurduktan sonra **Complete DHCP configuration** adımıyla sunucuyu AD'de yetkilendirdim. Domain'e üye bir Windows DHCP sunucusu bu yetki olmadan adres dağıtmıyor.
+
+Sonra 10, 20, 30, 40, 50 ve 60 için birer scope oluşturdum. VLAN 99'da DHCP yok, oradaki iki makine statik.
 
 ```text
 Scope name:     vlanXX
-Subnet:         10.10.XX.0/24
 Pool:           10.10.XX.100 - 10.10.XX.200
+Subnet:         255.255.255.0
 Router option:  10.10.XX.1
 DNS server:     10.10.20.20
 DNS domain:     ad.plumy.lab
 ```
 
 {{< slideshow >}}
-  {{< slide src="../part-6/img/dhcp-scope-range.png" caption="DHCP scope range örneği." >}}
-  {{< slide src="../part-6/img/dhcp-scope-gateway.png" caption="Router option pfSense gateway'e işaret ediyor." >}}
-  {{< slide src="../part-6/img/dhcp-scopes-active.png" caption="Windows DHCP scopes active." >}}
+  {{< slide src="img/dhcp-role-installation-type.png" caption="DHCP rolü için aynı sihirbaz." >}}
+  {{< slide src="img/dhcp-destination-server.png" caption="Rol, domain controller'ın kendisine kuruluyor." >}}
+  {{< slide src="img/dhcp-role-selection.png" caption="DHCP Server seçiliyor, AD DS ve DNS zaten kurulu." >}}
+  {{< slide src="../part-6/img/dhcp-post-deploy-config.png" caption="Complete DHCP configuration: AD'de yetkilendirme." >}}
+  {{< slide src="img/dhcp-scope-name.png" caption="İlk scope: vlan20." >}}
+  {{< slide src="../part-6/img/dhcp-scope-range.png" caption="Havuz .100–.200." >}}
+  {{< slide src="../part-6/img/dhcp-scope-gateway.png" caption="Gateway 10.10.20.1." >}}
+  {{< slide src="../part-6/img/dhcp-scopes-active.png" caption="Altı scope da aktif." >}}
 {{< /slideshow >}}
 
-### pfSense DHCP Relay
-
-pfSense DHCP Relay, pfSense DHCP Server açıkken çalışmıyor. Bu yüzden geçiş sırasını kontrollü yaptım:
-
-```text
-1. Windows DHCP scopes oluştur.
-2. Kritik hostları static/reservation yap.
-3. pfSense DHCP Server'ı kapat.
-4. DHCP Relay aç.
-5. Upstream server: 10.10.20.20.
-```
-
-{{< slideshow >}}
-  {{< slide src="../part-6/img/pfsense-dhcp-relay.png" caption="pfSense DHCP Relay, Windows Server'a forward ediyor." >}}
-{{< /slideshow >}}
-
-### Client Domain Join
-
-Client tarafında beklediğim lease şu şekildeydi:
-
-```text
-IP address: 10.10.60.100
-Subnet:     255.255.255.0
-Gateway:    10.10.60.1
-DNS server: 10.10.20.20
-Suffix:     ad.plumy.lab
-```
-
-```cmd
-ipconfig /all
-ping 10.10.60.1
-ping 10.10.20.20
-nslookup ad.plumy.lab
-```
-
-Join:
-
-```text
-sysdm.cpl -> Computer Name -> Change -> Member of: Domain -> ad.plumy.lab
-```
-
-{{< slideshow >}}
-  {{< slide src="../part-6/img/client-domain-join.png" caption="Windows client ad.plumy.lab domain'e katılıyor." >}}
-  {{< slide src="../part-6/img/client-domain-whoami.png" caption="Reboot sonrası domain identity doğrulandı." >}}
-{{< /slideshow >}}
-
-Burada küçük ama önemli bir not var: Windows Home domain join yapamaz. Pro, Enterprise, Education veya Server gerekir. `N` sadece media-feature varyantıdır.
-
-### Wazuh Windows Agent Baseline
-
-Firewall hardening ve Sysmon testlerinden önce Windows Server/DC ve Windows client üzerinde Wazuh agent'ı ayağa kaldırdım. Bu adım Part 11'deki telemetry path doğrulamasının ön koşulu oldu.
-
-```text
-Wazuh manager: 10.10.10.99
-DC agent:      WIN-LJCFR6SN8UF / 10.10.20.20
-Client agent:  client1 / 10.10.60.100
-Version:       Wazuh 4.14.5
-```
-
-{{< slideshow >}}
-  {{< slide src="../part-6/img/wazuh-agent-dc-running.png" caption="DC üzerinde Wazuh agent running durumda; authentication key görselde redact edildi." >}}
-  {{< slide src="../part-6/img/wazuh-agent-client-running.png" caption="Windows client üzerinde Wazuh agent running durumda; manager IP 10.10.10.99." >}}
-{{< /slideshow >}}
-
-Buradaki amaç detection yazmak değildi. Windows endpoint'lerin SIEM'e konuşabildiğini firewall hardening öncesinde baseline olarak görmek istedim.
-
----
-
-## Karşılaştığım Problemler
-
-**Core yerine GUI seçtim.** AD öğrenirken GUI araçları bana daha iyi geri bildirim verdi.
-
-**DHCP Relay için pfSense DHCP kapalı olmalı.** Her interface'te DHCP Server açık kalırsa relay enable olmuyor.
-
-**İlk lease gecikti.** VLAN 60 client hemen IP almamış gibi göründü, ama yenileme/bekleme sonrası `10.10.60.100` aldı.
-
-**Windows agent enrollment ayrı doğrulanmalı.** MSI kurulumu bitse bile manager IP, auth key ve firewall path doğru değilse agent Wazuh'ta aktif görünmez.
-
----
-
-## Ne Öğrendim?
-
-AD'de DNS'in merkezde olduğunu öğrendim. Domain client'ları public DNS veya pfSense DNS değil, DC DNS kullanmalı.
-
-Windows DHCP de AD lab için değerli oldu; DNS suffix ve DNS server bilgisini VLAN'lara düzenli dağıtabiliyor.
-
----
-
-## Doğrulama Kanıtı
-
-```cmd
-ipconfig /release
-ipconfig /renew
-ipconfig /all
-nslookup ad.plumy.lab
-nltest /dsgetdc:ad.plumy.lab
-whoami
-whoami /fqdn
-gpresult /r
-Get-Service WazuhSvc
-```
-
-Beklenen:
-
-```text
-Client 10.10.60.100/24 alır
-Gateway 10.10.60.1
-DNS 10.10.20.20
-Domain join başarılı
-whoami -> ad\plumy
-WazuhSvc -> Running
-```
-
----
-
-## Sırada Ne Var?
-
-Identity, DNS, DHCP ve domain-joined client hazır. Sıradaki büyük bölüm final pfSense firewall rules / segmentation pass.
-
----
-
-## Hızlı Referans
-
-```powershell
-Install-WindowsFeature AD-Domain-Services,DNS,DHCP -IncludeManagementTools
-```
+Aynı scope'u PowerShell ile açmak istersen karşılığı şu, ben arayüzden yaptım:
 
 ```powershell
 Add-DhcpServerv4Scope `
@@ -287,8 +144,64 @@ Set-DhcpServerv4OptionValue `
   -DnsDomain "ad.plumy.lab"
 ```
 
+### DHCP Relay
+
+Client'ın adres isteği broadcast olduğu için kendi VLAN'ından çıkmıyor. VLAN 60'taki makinenin isteğini VLAN 20'deki sunucuya pfSense'in taşıması gerekiyor. Buna DHCP Relay deniyor ve pfSense'in kendi DHCP sunucusu herhangi bir interface'te açıkken etkinleşmiyor. Bu yüzden sırayla gittim:
+
+1. Windows'ta scope'ları oluştur.
+2. Adresi değişmemesi gereken makineleri statik yap ya da reservation ver.
+3. pfSense'te bütün interface'lerde DHCP Server'ı kapat.
+4. **Services → DHCP Relay**'i aç, upstream server olarak `10.10.20.20` yaz.
+
+{{< slideshow >}}
+  {{< slide src="../part-6/img/pfsense-dhcp-relay.png" caption="DHCP Relay açık, upstream 10.10.20.20. ISOLATED seçili değil." >}}
+{{< /slideshow >}}
+
+## Client'ı domain'e almak
+
+VLAN 60'a bir Windows 10 Pro VM koydum. Sürüm fark ediyor, Windows Home domain'e katılamıyor.
+
+Client ilk anda adres almadı. Kısa bir bekleme ve `ipconfig /renew` sonrası `10.10.60.100` geldi. DHCP ve DNS satırlarında `10.10.20.20` yazması relay'in çalıştığını gösteriyor:
+
 ```cmd
 ipconfig /renew
+ipconfig /all
 nslookup ad.plumy.lab
-nltest /dsgetdc:ad.plumy.lab
 ```
+
+`nslookup` cevap vermiyorsa domain'e katılma da çalışmaz, çünkü client DC'yi DNS'ten buluyor. Cevap gelince:
+
+```text
+sysdm.cpl -> Computer Name -> Change -> Domain -> ad.plumy.lab
+```
+
+{{< slideshow >}}
+  {{< slide src="img/client-dhcp-lease.png" caption="Lease 10.10.60.100, DHCP ve DNS 10.10.20.20." >}}
+  {{< slide src="../part-6/img/client-domain-join.png" caption="client1, ad.plumy.lab domain'ine katılıyor." >}}
+  {{< slide src="../part-6/img/client-domain-whoami.png" caption="Domain kullanıcısıyla oturum: ad\plumy." >}}
+{{< /slideshow >}}
+
+Client'ta bakılacak iki şey daha var. İlk komut DC'yi bulup bulmadığını, ikincisi group policy'nin gelip gelmediğini gösteriyor:
+
+```cmd
+nltest /dsgetdc:ad.plumy.lab
+gpresult /r
+```
+
+## Windows'a Wazuh agent
+
+DC'ye agent kurmayı unutmuştum. Bir sonraki bölümde firewall kurallarını yazarken fark ettim, adımı ait olduğu yere, buraya koyuyorum.
+
+Agent'ın MSI paketini iki makineye de kurup manager adresi olarak `10.10.10.99` girdim. Kurulumun hatasız bitmesi agent'ın bağlandığı anlamına gelmiyor, servise ve dashboard'a ayrıca bakmak gerekiyor:
+
+```powershell
+Get-Service WazuhSvc
+```
+
+{{< slideshow >}}
+  {{< slide src="../part-6/img/wazuh-agent-dc-running.png" caption="DC'deki agent (003) çalışıyor." >}}
+  {{< slide src="../part-6/img/wazuh-agent-client-running.png" caption="client1'deki agent (004) çalışıyor." >}}
+  {{< slide src="img/wazuh-windows-agents-dashboard.png" caption="İki Windows agent aktif. Docker host ve honeypot o sırada bağlı değil." >}}
+{{< /slideshow >}}
+
+Lab'de artık bütün makineler yerinde. Aralarındaki trafik ise hâlâ [Part 3]({{< ref "/homelab/part-3" >}})'ten kalma "her yere izin ver" kurallarıyla geçiyor. [Part 11]({{< ref "/homelab/part-11" >}}) bunlarla ilgili.

@@ -4,76 +4,45 @@ date: 2026-05-19
 draft: false
 build:
   list: local
-description: "I build the base of the lab with Proxmox, an internal VLAN-aware bridge, and a pfSense firewall VM."
+description: "Post-install fixes on Proxmox, an internal bridge with no way out, and the pfSense VM that carries all lab traffic."
 tags: ["homelab", "proxmox", "pfsense", "networking", "virtualization"]
 ShowToc: true
 TocOpen: true
 ---
 
-This is the first layer of the lab. I start with one Proxmox node, one internal VLAN-aware bridge, and pfSense as the router and firewall between the outside network and the future lab networks.
+I have one physical machine running Proxmox. Windows, Docker, Wazuh, Kali and the honeypot will all land on it as VMs. Before any of them I set up the network: a separate bridge for the lab, and a pfSense VM between that bridge and my home network.
 
-I keep the goal small on purpose. I do not install services yet. Before I add Windows, Docker, Wazuh, Kali, honeypots, or malware-analysis machines, I want the network base to be correct.
-
----
-
-## What I Built
-
-```text
-Physical host:  homelab
-Hypervisor:     Proxmox VE
-Firewall VM:    prod-firewall
-WAN bridge:     vmbr0 -> home LAN / upstream router
-LAN bridge:     vmbr1 -> internal lab bridge, VLAN-aware, no physical uplink
-pfSense WAN:    vtnet0 -> 192.168.1.87/24
-pfSense LAN:    vtnet1 -> 10.10.1.1/24
-```
-
-{{< slideshow >}}
-  {{< slide src="img/topology.png" caption="Target topology for the lab: pfSense sits in the middle, and each major function will eventually live in its own VLAN." >}}
-  {{< slide src="img/pfsense-console-menu.png" caption="pfSense after first boot: WAN on vtnet0, LAN on vtnet1, and the console menu ready for initial network setup." >}}
-{{< /slideshow >}}
-
----
-
-## Why This Matters
-
-The firewall VM is the control point of the lab. Every later part depends on these basic rules:
-
-- lab VMs should not talk directly to the home router;
-- internal traffic should pass through pfSense;
-- Proxmox should not have an IP address on the internal lab bridge;
-- future VLANs should sit cleanly on top of `vmbr1`.
-
-This is what makes the project more than a group of VMs. It becomes a segmented lab where I can later test identity, telemetry, detection, attacks, honeypots, malware isolation, and automation in a controlled way.
-
----
-
-## Topology Slice
+At the end of this part the lab has exactly one VM, the firewall.
 
 ```text
 Internet / home router
         |
-      vmbr0
+      vmbr0                         192.168.1.0/24
         |
-  pfSense WAN
-  pfSense LAN
+  pfSense WAN   vtnet0              192.168.1.87/24
+  pfSense LAN   vtnet1              10.10.1.1/24
         |
-      vmbr1  (VLAN-aware, no bridge port, no Proxmox IP)
+      vmbr1     VLAN-aware, no bridge port, no Proxmox IP
         |
  future lab VLANs
 ```
 
-The key design choice is `vmbr1`. It is an internal software bridge. It has no physical port and no IP address on the Proxmox host. This keeps Proxmox management outside the lab segments.
+{{< slideshow >}}
+  {{< slide src="img/topology-initial-sketch.png" caption="The first sketch, before Metasploitable and the VLAN numbers were added." >}}
+  {{< slide src="img/topology.png" caption="Target topology: pfSense in the middle, each job in its own VLAN." >}}
+{{< /slideshow >}}
 
----
+## First login and repositories
 
-## Build Steps
+My first login to the web UI failed with `Login Failed`. I was typing the hostname into the username field. The right combination is user `root`, realm `Linux PAM standard authentication`, and the root password set during installation.
 
-### Proxmox Post-Install Fixes
+The next one came from `apt-get update`:
 
-The first cleanup was Proxmox package repositories. Without a paid subscription, the enterprise repository can break updates, so I disabled it and used the no-subscription repository.
+```text
+TASK ERROR: command 'apt-get update' failed: exit code 100
+```
 
-For Proxmox 9 (`trixie`):
+Proxmox points at the paid enterprise repository by default, and without a subscription the request is refused. I commented out the enterprise and Ceph repositories and added the no-subscription one. Mine is Proxmox 9 (trixie):
 
 ```bash
 sed -i 's/^/#/' /etc/apt/sources.list.d/pve-enterprise.sources
@@ -85,7 +54,7 @@ echo "deb http://download.proxmox.com/debian/pve trixie pve-no-subscription" \
 apt update && apt dist-upgrade -y
 ```
 
-For Proxmox 8 (`bookworm`):
+On Proxmox 8 (bookworm) the repository files end in `.list`:
 
 ```bash
 sed -i 's/^deb/#deb/' /etc/apt/sources.list.d/pve-enterprise.list
@@ -97,16 +66,11 @@ echo "deb http://download.proxmox.com/debian/pve bookworm pve-no-subscription" \
 apt update && apt dist-upgrade -y
 ```
 
-Optional subscription popup patch:
+The "No valid subscription" popup at login blocks nothing, clicking **OK** is enough.
 
-```bash
-sed -i.bak "s/NotFound/Active/g" /usr/share/perl5/PVE/API2/Subscription.pm
-systemctl restart pveproxy
-```
+## A separate bridge for the lab
 
-### Create the Internal Bridge
-
-In the Proxmox web UI, I created the bridge like this:
+The installer ties `vmbr0` to the physical NIC, which means my home network. I didn't want lab machines there, so I created a second bridge called `vmbr1`:
 
 ```text
 System -> Network -> Create -> Linux Bridge
@@ -117,90 +81,84 @@ VLAN aware:    enabled
 Comment:       LAB LAN
 ```
 
-{{< slideshow >}}
-  {{< slide src="img/bridge-01-overview.png" caption="Initial Proxmox network view: physical NIC and vmbr0 exist before the lab bridge is created." >}}
-  {{< slide src="img/bridge-03-create.png" caption="Creating vmbr1 as an internal VLAN-aware bridge with no IP and no physical bridge port." >}}
-{{< /slideshow >}}
-
-### Create the pfSense VM
-
-Next, I created `prod-firewall` as VM `101`.
-
-```text
-CPU:       2 cores
-RAM:       2 GB
-Disk:      32 GB, local-zfs
-NIC 1:     vmbr0, VirtIO -> WAN
-NIC 2:     vmbr1, VirtIO -> LAN
-```
+Both empty fields are empty on purpose. Without a bridge port, `vmbr1` has no direct path to the physical network. Without an IP, the Proxmox host has no address on the lab side. If it had one, every lab VM could try to reach the hypervisor. The VLAN aware box is there for the tags in Part 3.
 
 {{< slideshow >}}
-  {{< slide src="img/pfsense-vm-01-general.png" caption="pfSense VM creation: VM ID 101, name prod-firewall." >}}
-  {{< slide src="img/pfsense-vm-07-network.png" caption="First NIC on vmbr0. This becomes the WAN side of pfSense." >}}
-  {{< slide src="img/bridge-02-add-nic.png" caption="Second NIC added on vmbr1. This becomes the LAN side of pfSense." >}}
+  {{< slide src="img/bridge-01-overview.png" caption="Starting point: only nic0 and the vmbr0 attached to it." >}}
+  {{< slide src="img/bridge-03-create.png" caption="Creating vmbr1: no IP, no bridge port, VLAN aware on." >}}
 {{< /slideshow >}}
 
-### Install pfSense
+## The pfSense VM
 
-Most pfSense installer prompts stayed at their defaults:
+| Setting | Value |
+| --- | --- |
+| VM ID / name | 101 / prod-firewall |
+| CPU | 2 cores |
+| RAM | 2 GB |
+| Disk | 32 GB, local-zfs |
+| NIC 1 | vmbr0, VirtIO (WAN) |
+| NIC 2 | vmbr1, VirtIO (LAN) |
+
+The VM wizard adds one NIC. I added the second from the Hardware tab after the VM existed. Order matters here: the first NIC shows up in pfSense as `vtnet0` and the second as `vtnet1`.
+
+{{< slideshow >}}
+  {{< slide src="img/pfsense-vm-01-general.png" caption="VM ID 101, name prod-firewall." >}}
+  {{< slide src="img/pfsense-vm-02-os.png" caption="Selecting the Netgate installer ISO." >}}
+  {{< slide src="img/pfsense-vm-03-system.png" caption="Disk: 32 GB on local-zfs." >}}
+  {{< slide src="img/pfsense-vm-04-disks.png" caption="CPU: 1 socket, 2 cores." >}}
+  {{< slide src="img/pfsense-vm-05-cpu.png" caption="RAM: 2048 MB." >}}
+  {{< slide src="img/pfsense-vm-06-memory.png" caption="First NIC on vmbr0, this becomes WAN." >}}
+  {{< slide src="img/pfsense-vm-07-network.png" caption="Summary before creating the VM." >}}
+  {{< slide src="img/bridge-02-add-nic.png" caption="Adding the second NIC from the Hardware tab, vmbr1 becomes LAN." >}}
+{{< /slideshow >}}
+
+## Installing pfSense
+
+I kept most installer defaults. At the subscription prompt I picked **Install CE**. The filesystem is ZFS, and with a single disk the pool type is Stripe.
 
 ```text
-Install mode:      Install
+Edition:           pfSense CE 2.8.1
 Filesystem:        ZFS
 Pool type:         Stripe
 Partition scheme:  GPT
-WAN:               vtnet0
+WAN:               vtnet0 (DHCP)
 LAN:               vtnet1
 ```
 
 {{< slideshow >}}
-  {{< slide src="img/pfsense-install-02.png" caption="pfSense installer start screen." >}}
-  {{< slide src="img/pfsense-install-04.png" caption="Auto ZFS selected for the installation." >}}
-  {{< slide src="img/pfsense-install-08-iface.png" caption="Interface assignment: WAN on vtnet0, LAN on vtnet1." >}}
-  {{< slide src="img/pfsense-install-16.png" caption="Installation complete and ready to reboot." >}}
+  {{< slide src="img/pfsense-install-01-copyright.png" caption="Netgate Installer license screen." >}}
+  {{< slide src="img/pfsense-install-02.png" caption="Choosing Install pfSense." >}}
+  {{< slide src="img/pfsense-install-03.png" caption="The installer downloads packages, so it asks for network settings first." >}}
+  {{< slide src="img/pfsense-install-04.png" caption="vtnet0 as WAN." >}}
+  {{< slide src="img/pfsense-install-05.png" caption="WAN gets its address over DHCP." >}}
+  {{< slide src="img/pfsense-install-06.png" caption="vtnet1 as LAN." >}}
+  {{< slide src="img/pfsense-install-07.png" caption="LAN defaults to 192.168.1.1/24, the same range as my home network. It changes after install." >}}
+  {{< slide src="img/pfsense-install-08-iface.png" caption="Assignment summary: LAN vtnet1, WAN vtnet0." >}}
+  {{< slide src="img/pfsense-install-09.png" caption="No Plus subscription, Install CE." >}}
+  {{< slide src="img/pfsense-install-10.png" caption="ZFS and GPT." >}}
+  {{< slide src="img/pfsense-install-11.png" caption="Single disk, Stripe." >}}
+  {{< slide src="img/pfsense-install-12-disk.png" caption="Selecting the 32 GB da0 disk." >}}
+  {{< slide src="img/pfsense-install-13.png" caption="Confirming that the disk will be wiped." >}}
+  {{< slide src="img/pfsense-install-14-version.png" caption="Version: 2.8.1." >}}
+  {{< slide src="img/pfsense-install-15-post.png" caption="Network settings copied to the installed system." >}}
+  {{< slide src="img/pfsense-install-16.png" caption="Installation done, reboot." >}}
 {{< /slideshow >}}
 
-After the first boot, I used the pfSense console to set the LAN side:
+The installer had given LAN `192.168.1.1/24`. My home network is also `192.168.1.0/24`, so WAN and LAN were sitting in the same range. After the first boot I changed LAN from the console menu with `2) Set interface(s) IP address`:
 
 ```text
 LAN IPv4 address: 10.10.1.1
 Subnet:           24
 Gateway on LAN:   empty
-DHCP on LAN:      enabled later
 ```
 
----
+{{< slideshow >}}
+  {{< slide src="img/pfsense-console-menu.png" caption="Console after the change: WAN 192.168.1.87/24, LAN 10.10.1.1/24." >}}
+{{< /slideshow >}}
 
-## Problems I Hit
+## Checks
 
-**Proxmox update failed.** The enterprise repository was enabled, but I did not have a paid subscription. I disabled the enterprise and Ceph repositories, then added `pve-no-subscription`.
-
-**The internal bridge must not have an IP.** If `vmbr1` has an address, the Proxmox host becomes reachable from inside the lab. That weakens the boundary I want.
-
-**pfSense interface order matters.** The first NIC became `vtnet0`, and the second became `vtnet1`. I checked the mapping from the pfSense console before moving on.
-
----
-
-## What I Learned
-
-The important part of a virtual firewall is not just "two NICs." The important part is deciding which path each NIC owns. `vmbr0` is the outside path, `vmbr1` is the inside path, and pfSense is the only router I want between them.
-
-I also learned that Proxmox bridges can blur security boundaries if I assign IP addresses without thinking. Keeping `vmbr1` unnumbered makes the topology easier to understand and safer to expand.
-
----
-
-## Validation Evidence
-
-I consider this base healthy when these checks are true:
-
-```text
-Proxmox updates work from the no-subscription repo.
-vmbr1 exists, is VLAN-aware, and has no IP.
-pfSense boots with WAN=vtnet0 and LAN=vtnet1.
-pfSense LAN is 10.10.1.1/24.
-```
-
-Useful checks:
+On the Proxmox side I looked at these:
 
 ```bash
 pveversion
@@ -208,34 +166,6 @@ ip addr show vmbr1
 qm config 101
 ```
 
-On pfSense console:
+The `vmbr1` output should have no `inet` line. In `qm config 101`, `net0` should point to `vmbr0` and `net1` to `vmbr1`.
 
-```text
-Option 1 - Assign Interfaces
-Option 2 - Set interface(s) IP address
-```
-
----
-
-## What This Enables Next
-
-Next, I add a small Alpine jumpbox on the LAN side. It will become the controlled entry point into pfSense and the rest of the lab.
-
----
-
-## Quick Reference
-
-```text
-vmbr0 -> upstream/home network
-vmbr1 -> internal lab bridge, VLAN-aware, no physical uplink, no Proxmox IP
-pfSense vtnet0 -> WAN
-pfSense vtnet1 -> LAN
-pfSense LAN IP -> 10.10.1.1/24
-```
-
-```bash
-sed -i 's/^/#/' /etc/apt/sources.list.d/pve-enterprise.sources
-sed -i 's/^/#/' /etc/apt/sources.list.d/ceph.sources
-echo "deb http://download.proxmox.com/debian/pve trixie pve-no-subscription" >> /etc/apt/sources.list
-apt update && apt dist-upgrade -y
-```
+Nothing lives on the LAN side yet, so I can't open the pfSense web UI either. In [Part 2]({{< ref "/homelab/part-2" >}}) I put a small Alpine VM there and reach the UI through it.

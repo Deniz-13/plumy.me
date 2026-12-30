@@ -4,80 +4,33 @@ date: 2026-05-28T12:00:00+03:00
 draft: false
 build:
   list: local
-description: "pfSense üzerinde Snort IDS kurdum, HONEYPOT VLAN'a T-Pot ekledim, logları Wazuh'a gönderdim ve decoder/query problemlerini çözdüm."
+description: "pfSense'e Snort, HONEYPOT segmentine T-Pot kurdum. Wazuh'ta görünmeyen Snort alert'lerinin üç ayrı sebebi ve boş kalan saldırı haritası."
 tags: ["homelab", "snort", "ids", "tpot", "honeypot", "wazuh", "suricata", "pfsense"]
 ShowToc: true
 TocOpen: true
 ---
 
-[Part 6]({{< ref "/homelab/part-6" >}}) ile Wazuh temelini kurmuştum. Bu bölümde detection ve deception katmanı ekledim: pfSense üzerinde Snort, HONEYPOT VLAN içinde T-Pot.
+[Part 6]({{< ref "/homelab/part-6" >}})'da Wazuh log toplamaya başlamıştı. Şimdi ona saldırı gören iki kaynak ekliyorum: pfSense üzerinde Snort ve HONEYPOT segmentinde T-Pot.
 
-Amacım sadece tool çalıştırmak değildi. Anlamlı telemetry üretmek, bunun Wazuh'a ulaştığını görmek ve event kaybolursa nerede kaybolduğunu anlayabilmek istedim.
-
----
-
-## Ne İnşa Ettim?
+İkisini kurmak kolaydı. Vaktin çoğu, Snort'un ürettiği alert'in neden Wazuh'ta görünmediğini bulmaya gitti.
 
 ```text
-Snort:        pfSense package, IDS mode
-Interfaces:   WAN and LAN
-Rules:        Community + focused ET Open categories
-Honeypot:     T-Pot in VLAN 50
-Telemetry:    T-Pot Suricata eve.json -> Wazuh agent
-Test source:  Kali in VLAN 40
+Kali 10.10.40.102  ->  T-Pot 10.10.50.50
+
+pfSense Snort -> pfSense system log -> syslog -> Wazuh 10.10.10.99
+T-Pot Suricata eve.json -> Wazuh agent -------> Wazuh 10.10.10.99
 ```
 
-{{< slideshow >}}
-  {{< slide src="../part-3/img/snort-02-installed.png" caption="Snort paketi pfSense üzerinde kuruldu." >}}
-  {{< slide src="../part-3/img/tpot-vm-specs.png" caption="T-Pot VM HONEYPOT VLAN için oluşturuldu." >}}
-  {{< slide src="../part-3/img/wazuh-suricata-events.png" caption="T-Pot Suricata event'leri Wazuh içinde parse edildi." >}}
-{{< /slideshow >}}
-
----
-
-## Neden Önemli?
-
-Bu noktada lab detection ortamı gibi davranmaya başladı. Kali'den trafik üretip Snort/T-Pot/Wazuh zincirinde ne göründüğünü test edebiliyorum.
-
-```text
-packet -> Snort alert -> pfSense system log -> Wazuh syslog listener -> decoder -> searchable event
-```
-
----
-
-## Topoloji Kesiti
-
-```text
-Kali 10.10.40.102  ->  HONEYPOT VLAN 50  ->  T-Pot 10.10.50.x
-        |
-        |-- test traffic
-
-pfSense Snort -> pfSense syslog -> Wazuh 10.10.10.99
-T-Pot agent -> Wazuh 10.10.10.99
-T-Pot Suricata eve.json -> Wazuh localfile JSON
-```
-
----
-
-## Kurulum Adımları
-
-### Snort
+## Snort
 
 ```text
 System -> Package Manager -> Available Packages -> snort -> Install
 Services -> Snort
 ```
 
-Blocking'i kapalı bıraktım. Bu kurulumda Snort'u IPS değil IDS mode'da kullandım.
+**Global Settings** altında Snort GPLv2 Community ve ET Open kurallarını açıp **Updates** sekmesinden indirdim. Sonra WAN ve LAN için birer interface ekledim ve ikisinde de **Send Alerts to System Log**'u işaretledim. Blocking kapalı, yani Snort trafiği yalnız izliyor, kesmiyor.
 
-{{< slideshow >}}
-  {{< slide src="../part-3/img/snort-01-search.png" caption="pfSense üzerinde Snort package aranıyor." >}}
-  {{< slide src="../part-3/img/snort-03-wan-iface.png" caption="WAN interface ve Send Alerts to System Log." >}}
-  {{< slide src="../part-3/img/snort-04-lan-iface.png" caption="LAN interface aynı mantıkla yapılandırıldı." >}}
-  {{< slide src="../part-3/img/snort-05-iface-overview.png" caption="Snort interface'leri çalışıyor, blocking disabled." >}}
-{{< /slideshow >}}
-
-pfSense tarafında RAM kısıtlı olduğu için rule seçimini küçük tuttum:
+ET Open kategorilerinin hepsini seçince 2 GB RAM'li pfSense'e fazla geliyor. Şu dördüyle yetindim:
 
 ```text
 snort-community.rules
@@ -87,16 +40,46 @@ emerging-malware.rules
 ```
 
 {{< slideshow >}}
-  {{< slide src="../part-3/img/snort-06-global-rules.png" caption="Snort global rule kaynakları aktif." >}}
-  {{< slide src="../part-3/img/snort-07-update.png" caption="Rule update başarılı şekilde tamamlandı." >}}
-  {{< slide src="../part-3/img/snort-10-alerts.png" caption="İlk Snort alert pfSense içinde görünüyor." >}}
+  {{< slide src="../part-3/img/snort-01-search.png" caption="Package Manager'da snort." >}}
+  {{< slide src="../part-3/img/snort-02-installed.png" caption="Paket kuruldu." >}}
+  {{< slide src="../part-3/img/snort-06-global-rules.png" caption="Kural kaynakları: GPLv2 Community, ET Open ve OpenAppID." >}}
+  {{< slide src="../part-3/img/snort-07-update.png" caption="Kurallar indirildi." >}}
+  {{< slide src="../part-3/img/snort-03-wan-iface.png" caption="WAN interface'i, Send Alerts to System Log açık." >}}
+  {{< slide src="../part-3/img/snort-04-lan-iface.png" caption="LAN interface'i aynı ayarlarla." >}}
+  {{< slide src="../part-3/img/snort-08-categories.png" caption="Kategori ekranı. Burada hepsi seçili, sonra dörde indirdim." >}}
+  {{< slide src="../part-3/img/snort-05-iface-overview.png" caption="Snort iki interface'te çalışıyor, blocking kapalı." >}}
+  {{< slide src="../part-3/img/snort-09-service-running.png" caption="Status → Services altında snort çalışıyor." >}}
 {{< /slideshow >}}
 
-### Wazuh Snort Decoder
+Denemek için zararsız bir test adresi var. Döndürdüğü metin, root yetkisi almış bir komutun çıktısına benziyor ve Snort'un 498 numaralı kuralını tetikliyor:
 
-pfSense Snort CSV alert ürettiği için built-in `snort-full` / `snort-fast` decoder'ları eşleşmedi. Bu yüzden local decoder yazdım.
+```bash
+curl http://testmynids.org/uid/index.html
+```
 
-`/var/ossec/etc/decoders/local_decoder.xml`:
+{{< slideshow >}}
+  {{< slide src="../part-3/img/snort-10-alerts.png" caption="İlk alert: INDICATOR-COMPROMISE id check returned root." >}}
+{{< /slideshow >}}
+
+## Alert pfSense'te var, Wazuh'ta yok
+
+Snort'un kendi sayfasında alert duruyordu. Wazuh'ta `snort` diye aradığımda çıkan üç kayıt ise benim az önce çalıştırdığım `sudo grep -i snort ...` komutlarıydı.
+
+{{< slideshow >}}
+  {{< slide src="../part-3/img/snort-11-wazuh-discover.png" caption="snort araması: üç kayıt, üçü de benim sudo komutlarım." >}}
+{{< /slideshow >}}
+
+Arka arkaya üç sorun çıktı.
+
+**Alert system log'a yazılmıyordu.** Snort alert'leri `/var/log/snort/<iface>/alert` dosyasında tutuyor, pfSense o dosyayı syslog ile göndermiyor. **Send Alerts to System Log** kutusu bunun için. İşaretledikten sonra Snort'u yeniden başlatmak gerekiyor.
+
+**Wazuh satırı tanımıyordu.** pfSense'teki Snort, alert'i CSV olarak yazıyor. Wazuh'un hazır `snort-full` ve `snort-fast` decoder'ları bu biçime uymuyor:
+
+```text
+05/26/26-13:28:52.312298 ,1,498,11,"...",TCP,src,sport,dst,dport,...
+```
+
+Wazuh manager'da kendi decoder'ımı yazdım, `/var/ossec/etc/decoders/local_decoder.xml`:
 
 ```xml
 <decoder name="snort-csv">
@@ -109,9 +92,7 @@ pfSense Snort CSV alert ürettiği için built-in `snort-full` / `snort-fast` de
 </decoder>
 ```
 
-Rule:
-
-`/var/ossec/etc/rules/local_rules.xml`:
+Ve `/var/ossec/etc/rules/local_rules.xml` içine bir kural:
 
 ```xml
 <group name="snort,">
@@ -122,105 +103,122 @@ Rule:
 </group>
 ```
 
-Test:
-
 ```bash
-sudo /var/ossec/bin/wazuh-logtest
-curl http://testmynids.org/uid/index.html
+sudo systemctl restart wazuh-manager
 ```
 
-Doğru query:
+`sudo /var/ossec/bin/wazuh-logtest` aracına pfSense'ten gelen gerçek bir satırı yapıştırınca `decoder: snort-csv` ve `id: 100100` çıkıyor.
+
+Bu testte decoder adını ve kural numarasını doğruladım, IP ve port alanlarının dolduğunu ayrıca kontrol etmedim. İkinci decoder'ın regex'inden şüpheliyim: Wazuh'un varsayılan regex motorunun [desteklediği ifadeler](https://www.ossec.net/docs/docs/syntax/regex.html) arasında `[^"]+` ve `[\d.]+` gibi köşeli parantezli sınıflar yok. `srcip` boş geliyorsa etiketi `<regex type="pcre2">` yapıp yeniden dene. `id` alanına da dikkat et: ilk grup alert metnini yakaladığı için oraya numara değil açıklama yazılıyor.
+
+**Aramam yanlıştı.** Alert artık geliyordu ama `snort` araması hâlâ boştu. Alert metninde "snort" kelimesi geçmiyor. İşe yarayan aramalar:
 
 ```text
 rule.id:100100
 decoder.name:snort-csv
 ```
 
-### T-Pot
+## T-Pot
 
-T-Pot'u HONEYPOT VLAN'a kurdum. Kaynak tüketimini makul tutmak için mini/light profile seçtim.
+T-Pot, birçok honeypot'u Docker container'ları olarak tek makinede çalıştıran hazır bir paket.
+
+| Özellik | Değer |
+| --- | --- |
+| VM ID / ad | 107 / vuln-honeypot |
+| İşletim sistemi | Ubuntu Server 26.04 |
+| CPU | 4 vCPU (2 socket × 2 çekirdek) |
+| RAM | 8 GB |
+| Disk | 64 GB |
+| Network | vmbr1, VLAN 50 |
+| IP | 10.10.50.50 (statik) |
+
+Kurulumda mini profili seçtim:
 
 ```bash
 env bash -c "$(curl -sL https://github.com/telekom-security/tpotce/raw/master/install.sh)"
 ```
 
 {{< slideshow >}}
-  {{< slide src="../part-3/img/tpot-ip-config.png" caption="T-Pot HONEYPOT VLAN içinde IP alıyor." >}}
-  {{< slide src="../part-3/img/wazuh-agents-dashboard.png" caption="Honeypot agent eklendikten sonra Wazuh agent görünümü." >}}
+  {{< slide src="../part-3/img/tpot-vm-specs.png" caption="VM özeti: 4 vCPU, 8 GB RAM, VLAN 50." >}}
+  {{< slide src="../part-3/img/tpot-ip-config.png" caption="Statik adres 10.10.50.50." >}}
 {{< /slideshow >}}
 
-### T-Pot Suricata Logslarını Wazuh'a Forward Etmek
+Ardından Docker host'taki agent adımlarını burada da uyguladım, `python3-docker` dahil.
 
-Wazuh agent host aktivitesini görür, ama asıl saldırı verisi T-Pot loglarındadır. Bu yüzden Suricata `eve.json` dosyasını JSON localfile olarak ekledim:
+### Suricata loglarını Wazuh'a almak
+
+Agent makinenin kendi loglarını görüyor, asıl saldırı kayıtları ise T-Pot'un veri dizininde. `.env` dosyasında `TPOT_DATA_PATH=./data` yazıyor, bu kurulumda karşılığı `/home/honeypot/tpotce/data`:
 
 ```bash
 sudo find /home/honeypot/tpotce/data -name "*.json"
 ```
+
+Honeypot makinesindeki agent'ın `/var/ossec/etc/ossec.conf` dosyasına (manager'dakine değil) Suricata'yı ekledim:
 
 ```xml
 <localfile>
   <log_format>json</log_format>
   <location>/home/honeypot/tpotce/data/suricata/log/eve.json</location>
 </localfile>
-```
-
-```bash
-sudo /var/ossec/bin/wazuh-logtest
-curl http://testmynids.org/uid/index.html
 ```
 
 ```bash
 sudo systemctl restart wazuh-agent
 ```
 
----
+Wildcard ile bütün honeypot loglarını almadım. `eve.json` trafik altında tek başına hızla büyüyor. Önce işe yarayanları seçip sırayla eklemek daha iyi.
 
-## Karşılaştığım Problemler
+### Beş saniyede bir gelen healthcheck
 
-**Snort alert var ama Wazuh'ta yoktu.** Alert'in önce pfSense system log'a düşmesi, sonra Wazuh tarafından decode edilmesi gerekiyordu.
+Docker event'leri çalışmaya başlayınca bu sefer fazlası geldi. T-Pot'un `tpotinit` container'ı kendini beş saniyede bir kontrol ediyor ve her kontrol Wazuh'a bir kayıt olarak düşüyor:
 
-**`snort` diye aramak yanlıştı.** Event vardı ama içinde `snort` kelimesi yoktu. `rule.id:100100` ve `decoder.name:snort-csv` daha doğru query oldu.
+```text
+exec_start: /bin/sh -c test -f /tmp/success || exit 1
+```
 
-**T-Pot Attack Map boş kaldı.** Internal RFC1918 IP geolocate edilemediği için map boştu. Event'ler aslında Kibana/Wazuh içindeydi.
+{{< slideshow >}}
+  {{< slide src="../part-3/img/wazuh-docker-events-honeypot.png" caption="Honeypot'tan gelen Docker kayıtları, üsttekiler tpotinit healthcheck'i." >}}
+{{< /slideshow >}}
 
----
+Manager'daki `local_rules.xml` dosyasına seviyesi 0 olan bir kural yazdım, seviye 0 alert üretmiyor:
 
-## Ne Öğrendim?
+```xml
+<group name="docker,">
+  <rule id="100200" level="0">
+    <if_group>docker</if_group>
+    <field name="docker.Action">^exec_start</field>
+    <description>Docker healthcheck exec_start</description>
+  </rule>
+</group>
+```
 
-Boş dashboard'ın veri yok anlamına gelmediğini öğrendim. Forwarding, decoder, indexing ve query ayrı ayrı doğrulanmalı.
+Bu kural gereğinden geniş. `docker exec` ile bir container'a girildiğinde oluşan event de `exec_start` ile başlıyor ve o da susuyor. Bir saldırgan container içinde komut çalıştırırsa görmek istediğim şey tam olarak bu. Filtreyi `tpotinit`'e daraltmak yapılacaklar listemde.
 
-Görselleştirmeleri de ground truth gibi okumamak gerektiğini gördüm. İç lab trafiğinde dünya haritası yerine `src_ip` ve raw event araması daha güvenilir.
+Part 6'daki `logall` açıksa susturulan kayıtlar arşive yazılmaya devam ediyor. Seviye 0 yalnız alert'i kesiyor.
 
----
+## Kali'den deneme
 
-## Doğrulama Kanıtı
+T-Pot internete açık değil, kendiliğinden saldırı gelmiyor. Saldıran ben oluyorum. Kurulum sürecindeki geniş izin kuralı dururken trafik geçiyor. Kurallar [Part 11]({{< ref "/homelab/part-11" >}})'de sıkılaştıktan sonra denemek için **Firewall → Rules → PENTEST** sekmesine, kapanış kuralının üstüne geçici bir izin gerekiyor: kaynak `10.10.40.102`, hedef `10.10.50.50`. pfSense kuralı trafiğin girdiği interface'te değerlendiriyor, HONEYPOT sekmesine yazılan kural bu trafiğe etki etmez.
 
 ```bash
-curl http://testmynids.org/uid/index.html
-sudo /var/ossec/bin/wazuh-logtest
 nmap -sV --top-ports 50 10.10.50.50
 ssh root@10.10.50.50
 ```
 
+SSH denemesini karşılayan gerçek bir sunucu değil, Cowrie adlı SSH honeypot'u.
+
+Taramadan sonra T-Pot'un Attack Map'ini açtım, bomboştu. Harita kaynak IP'yi bir ülkeye yerleştirmeye çalışıyor, `10.10.40.102` gibi private adreslerin konumu olmadığı için onları hiç göstermiyor. Kayıtlar yerindeydi: Kibana'da `src_ip:10.10.40.102` araması 25 saldırı, Wazuh aynı IP için 10 Suricata kaydı gösterdi.
+
 ```text
-rule.id:100100
-data.src_ip:10.10.40.102
-agent.name:honeypot
+agent.name:honeypot and data.src_ip:10.10.40.102
 ```
 
----
+{{< slideshow >}}
+  {{< slide src="img/tpot-home-dashboard.png" caption="T-Pot'un ana sayfası, jumpbox tunnel'ı ile 64297 portunda." >}}
+  {{< slide src="img/tpot-kibana-kali-events.png" caption="Kibana: Kali'den 25 kayıt, harita boş." >}}
+  {{< slide src="../part-3/img/wazuh-suricata-events.png" caption="Aynı saldırıdan Wazuh'a gelen Suricata kayıtları." >}}
+{{< /slideshow >}}
 
-## Sırada Ne Var?
+Docker host'un loglarında tekrar eden `[resolver] failed to query external DNS server` uyarısını bu bölümde çözmedim, hâlâ açık.
 
-Detection ve honeypot telemetry çalışıyor. Sırada lab'e uzaktan güvenli erişim kurmak var; pfSense'i internete açmadan yönetim yolunu çözmem gerekiyor.
-
----
-
-## Hızlı Referans
-
-```xml
-<localfile>
-  <log_format>json</log_format>
-  <location>/home/honeypot/tpotce/data/suricata/log/eve.json</location>
-</localfile>
-```
+Bu sırada başka bir ihtiyaç çıktı: lab evde duracak, ben dışarıda olacaktım. [Part 8]({{< ref "/homelab/part-8" >}}) uzaktan erişimle ilgili.

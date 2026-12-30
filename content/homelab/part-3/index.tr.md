@@ -4,216 +4,142 @@ date: 2026-05-21
 draft: false
 build:
   list: local
-description: "pfSense üzerinde VLAN'ları tanımladım, gateway IP'lerini verdim, ilk DHCP düzenini kurdum ve geçici allow rule'larını belgeledim."
+description: "pfSense üzerinde yedi VLAN tanımladım, her birine gateway verdim, kurulum süresince geçerli geniş izin kuralını ve ilk DHCP havuzlarını kurdum."
 tags: ["homelab", "pfsense", "vlan", "dhcp", "networking", "segmentation"]
 ShowToc: true
 TocOpen: true
 ---
 
-[Part 2]({{< ref "/homelab/part-2" >}}) sonunda pfSense'e erişebiliyor ve jumpbox'ı kullanabiliyordum. Bu bölümde flat LAN'i segmentli bir lab ağına dönüştürdüm.
+[Part 2]({{< ref "/homelab/part-2" >}}) sonunda pfSense arayüzüne girebiliyordum ama lab hâlâ tek bir düz ağdı. Bu bölümde onu yedi VLAN'a böldüm. Kali ile domain controller'ın aynı ağda durmasını istemiyorum, zararlı yazılım makinelerinin ise hiçbir şeyi görmemesi gerekiyor.
 
-Amacım önce VLAN interface'lerini oluşturmak, her segmente gateway IP vermek, kurulum aşamasında işimi kolaylaştıracak DHCP'yi açmak ve final firewall policy'yi ayrı bir bölüme bırakmaktı.
+Firewall kurallarını burada sıkılaştırmadım. VM'ler daha kurulmadı ve hepsi güncelleme indirecek, o iş [Part 11]({{< ref "/homelab/part-11" >}})'e kaldı.
 
----
+| VLAN | pfSense'teki adı | Gateway | Kim oturacak |
+|---:|---|---|---|
+| yok | LAN | `10.10.1.1/24` | jumpbox |
+| 10 | DEFENCE | `10.10.10.1/24` | Wazuh (SIEM) |
+| 20 | MANAGEMENT | `10.10.20.1/24` | Active Directory, DNS, DHCP |
+| 30 | CONTAINER | `10.10.30.1/24` | Docker host ve container'lar |
+| 40 | PENTEST | `10.10.40.1/24` | Kali ve zafiyetli hedefler |
+| 50 | HONEYPOT | `10.10.50.1/24` | T-Pot |
+| 60 | CLIENT | `10.10.60.1/24` | Windows client'lar |
+| 99 | ISOLATED | `10.10.99.1/24` | malware analiz makineleri |
 
-## Ne İnşa Ettim?
+Gateway'in üçüncü hanesi VLAN numarasıyla aynı. Bir IP gördüğümde hangi segmentten geldiğini tabloya bakmadan anlıyorum.
 
-```text
-Parent interface: vtnet1
-VLAN 10: SIEM
-VLAN 20: DEFENCE
-VLAN 30: CONTAINER
-VLAN 40: PENTEST
-VLAN 50: HONEYPOT
-VLAN 60: CLIENT
-VLAN 99: ISOLATED
-```
-
-| Segment | VLAN | Gateway | Amaç |
-|---|---:|---|---|
-| LAN | native | `10.10.1.1/24` | jumpbox ve erken yönetim |
-| SIEM | 10 | `10.10.10.1/24` | Wazuh ve monitoring |
-| DEFENCE | 20 | `10.10.20.1/24` | AD, DNS, DHCP |
-| CONTAINER | 30 | `10.10.30.1/24` | Docker ve automation |
-| PENTEST | 40 | `10.10.40.1/24` | Kali ve vulnerable target |
-| HONEYPOT | 50 | `10.10.50.1/24` | honeypot telemetry |
-| CLIENT | 60 | `10.10.60.1/24` | Windows endpoint'ler |
-| ISOLATED | 99 | `10.10.99.1/24` | malware-analysis isolation |
-
----
-
-## Neden Önemli?
-
-Segmentasyon lab'i büyütülebilir hale getirdi. Hangi sistemler konuşacak, hangileri default block olacak, telemetry nereden gelecek ve lateral movement firewall üzerinden geçerken nasıl görünecek gibi soruları artık daha net sorabiliyorum.
-
-Pratikte şu soruları ayrı ayrı görünür hale getirir:
-
-- Hangi sistemlerin konuşmasına izin verilecek?
-- Hangi segmentler default block olacak?
-- Telemetry hangi segmentten hangi servise akacak?
-- Lateral movement firewall sınırından geçerken nasıl görünecek?
-
-Kurulum aşamasında geniş allow rule kullandım. Bunu özellikle geçici tuttum; final policy Part 11'de daraltılacak.
-
----
-
-## Topoloji Kesiti
-
-```text
-pfSense LAN parent: vtnet1
-  |-- vtnet1.10  SIEM       10.10.10.1/24
-  |-- vtnet1.20  DEFENCE    10.10.20.1/24
-  |-- vtnet1.30  CONTAINER  10.10.30.1/24
-  |-- vtnet1.40  PENTEST    10.10.40.1/24
-  |-- vtnet1.50  HONEYPOT   10.10.50.1/24
-  |-- vtnet1.60  CLIENT     10.10.60.1/24
-  |-- vtnet1.99  ISOLATED   10.10.99.1/24
-```
-
----
-
-## Kurulum Adımları
-
-### VLAN Tanımlama
+## VLAN'ları tanımlamak
 
 ```text
 Interfaces -> VLANs -> Add
 Parent:      vtnet1
-Tag:         VLAN ID
+Tag:         10, 20, 30, 40, 50, 60, 99
 Description: segment name
 ```
 
+Hepsinin parent'ı `vtnet1`, yani pfSense'in `vmbr1`'e bağlı LAN bacağı. Bridge'i Part 1'de VLAN aware açtığım için Proxmox tarafında yeni bir şey gerekmedi. Bir VM'i segmente koymak için NIC'ine tag yazmak yetiyor.
+
 {{< slideshow >}}
-  {{< slide src="../part-1/img/vlan-01-create-siem.png" caption="vtnet1 üzerinde ilk VLAN oluşturuluyor." >}}
-  {{< slide src="../part-1/img/vlan-02-list.png" caption="Lab VLAN listesi." >}}
+  {{< slide src="../part-1/img/vlan-01-create-siem.png" caption="VLAN 10." >}}
+  {{< slide src="../part-1/img/vlan-02-list.png" caption="VLAN 20." >}}
+  {{< slide src="../part-1/img/vlan-03-iface-page.png" caption="VLAN 30." >}}
+  {{< slide src="../part-1/img/vlan-04-add-iface.png" caption="VLAN 40." >}}
+  {{< slide src="../part-1/img/vlan-05-enable.png" caption="VLAN 50." >}}
+  {{< slide src="../part-1/img/vlan-06-rename.png" caption="VLAN 60." >}}
+  {{< slide src="../part-1/img/vlan-07-assigned-list.png" caption="VLAN 99." >}}
 {{< /slideshow >}}
 
-### Interface Olarak Atama
-
-VLAN objesi tek başına yetmedi. pfSense tarafında firewall rule, gateway ve DHCP ayarlarını yönetebilmek için her VLAN'ı ayrıca interface olarak assign etmem gerekti.
+pfSense'te VLAN tanımı tek başına bir şey yapmıyor. Interface olarak atanana kadar ne firewall sekmesi var, ne IP'si, ne DHCP'si:
 
 ```text
 Interfaces -> Assignments
-Available network ports -> vtnet1.X
-Add
-Enable interface
-Rename OPTx
-Static IPv4 gateway address
+Available network ports -> vtnet1.X -> Add
 ```
 
 {{< slideshow >}}
-  {{< slide src="../part-1/img/vlan-03-iface-page.png" caption="VLAN interface'leri eklenmeden önce Assignments." >}}
-  {{< slide src="../part-1/img/vlan-04-add-iface.png" caption="vtnet1.10 interface olarak ekleniyor." >}}
-  {{< slide src="../part-1/img/vlan-05-enable.png" caption="Interface enable ediliyor ve Static IPv4 seçiliyor." >}}
-  {{< slide src="../part-1/img/vlan-07-assigned-list.png" caption="Tüm VLAN'lar interface olarak atanmış durumda." >}}
+  {{< slide src="../part-1/img/vlan-iface-08-list.png" caption="Yedi VLAN OPT1'den OPT7'ye kadar atandı." >}}
 {{< /slideshow >}}
 
-### Gateway IP'leri
+Sonra her `OPTx` sayfasında interface'i açtım, adını verdim ve gateway IP'sini yazdım. **IPv4 Upstream gateway** alanı `None` kalıyor. Oraya bir şey seçersen pfSense o interface'i WAN gibi görüyor.
 
-Her segmente `.1/24` gateway verdim.
+```text
+Enable interface:         checked
+Description:              segment name
+IPv4 Configuration Type:  Static IPv4
+IPv4 Address:             10.10.X.1/24
+IPv4 Upstream gateway:    None
+```
 
 {{< slideshow >}}
-  {{< slide src="../part-1/img/vlan-ip-01.png" caption="SIEM gateway: 10.10.10.1/24." >}}
-  {{< slide src="../part-1/img/vlan-ip-02.png" caption="DEFENCE gateway: 10.10.20.1/24." >}}
-  {{< slide src="../part-1/img/vlan-ip-03.png" caption="CONTAINER gateway: 10.10.30.1/24." >}}
-  {{< slide src="../part-1/img/vlan-ip-04.png" caption="PENTEST gateway: 10.10.40.1/24." >}}
-  {{< slide src="../part-1/img/vlan-ip-05.png" caption="HONEYPOT gateway: 10.10.50.1/24." >}}
-  {{< slide src="../part-1/img/vlan-ip-06.png" caption="CLIENT gateway: 10.10.60.1/24." >}}
-  {{< slide src="../part-1/img/vlan-ip-07.png" caption="ISOLATED gateway: 10.10.99.1/24; bu segment daha sonra daha katı izolasyonla ele alınacak." >}}
+  {{< slide src="../part-1/img/vlan-ip-01.png" caption="OPT1 → DEFENCE, 10.10.10.1/24." >}}
+  {{< slide src="../part-1/img/vlan-ip-02.png" caption="OPT2 → MANAGEMENT, 10.10.20.1/24." >}}
+  {{< slide src="../part-1/img/vlan-ip-03.png" caption="CONTAINER, 10.10.30.1/24." >}}
+  {{< slide src="../part-1/img/vlan-ip-04.png" caption="OPT4 → PENTEST, 10.10.40.1/24." >}}
+  {{< slide src="../part-1/img/vlan-ip-05.png" caption="HONEYPOT, 10.10.50.1/24." >}}
+  {{< slide src="../part-1/img/vlan-ip-06.png" caption="CLIENT, 10.10.60.1/24." >}}
+  {{< slide src="../part-1/img/vlan-ip-07.png" caption="ISOLATED, 10.10.99.1/24." >}}
 {{< /slideshow >}}
 
-### Geçici Allow Rule
+## Kurulum süresince geçici izin
 
-pfSense yeni interface'leri varsayılan olarak bloklar. Kurulum aşamasında VM'lerin update alabilmesi ve paket indirebilmesi için her VLAN'a geçici bir broad allow rule koydum.
+pfSense yeni bir interface'te her şeyi reddediyor. Bu hâliyle hiçbir VM paket indiremez. LAN'daki varsayılan izin kuralını yedi VLAN'a kopyaladım:
 
 ```text
 Action:       Pass
-Interface:    target VLAN
-Source:       target VLAN net
+Interface:    hedef VLAN
+Source:       hedef VLAN'ın kendi subnet'i
 Destination:  any
 ```
 
+Kopyalarken source alanı olduğu gibi geliyor, yani yeni sekmede hâlâ `LAN subnets` yazıyor. O kural DEFENCE sekmesinde hiçbir pakete uymaz. Her kopyayı açıp source'u o VLAN'ın subnet'iyle değiştirdim. Kopyalama penceresindeki **Enable Interface Address/Net conversion** kutusu bu dönüşüm için var, ben işaretlemeden elle yaptım.
+
 {{< slideshow >}}
-  {{< slide src="../part-1/img/vlan-iface-09-allow-rule.png" caption="Kurulum aşaması allow rule." >}}
-  {{< slide src="../part-1/img/copy-rule-all.png" caption="Rule diğer interface'lere kopyalanıyor." >}}
+  {{< slide src="../part-1/img/vlan-iface-09-allow-rule.png" caption="LAN'daki varsayılan izin kuralı seçiliyor." >}}
+  {{< slide src="../part-1/img/vlan-ip-08.png" caption="Kural CONTAINER interface'ine kopyalanıyor." >}}
+  {{< slide src="../part-1/img/copy-rule-all.png" caption="DEFENCE'teki kopya: source, DEFENCE subnets olarak düzeltildi." >}}
 {{< /slideshow >}}
 
-Bu final firewall policy değil. Sadece build aşaması için kullandığım bir kolaylık.
+Bu kural dururken VLAN'lar arasında gerçek bir ayrım yok, herkes herkese ulaşıyor.
 
-### İlk DHCP
+## İlk DHCP havuzları
+
+DHCP sayfasında pfSense, ISC DHCP'nin artık geliştirilmediğini söyleyip Kea'ya geçmeyi öneriyor. Geçişi hemen yaptım. Ortada lease ya da reservation yokken bu tek bir ayar, sonra yapınca taşınacak kayıt birikiyor.
 
 ```text
-LAN:        10.10.1.100-10.10.1.200
-DEFENCE:    10.10.20.100-10.10.20.200
-CONTAINER:  10.10.30.100-10.10.30.200
-CLIENT:     10.10.60.100-10.10.60.200
+System -> Advanced -> Networking -> Server Backend: Kea DHCP
 ```
 
+| Interface | Havuz |
+|---|---|
+| LAN | `10.10.1.50` – `10.10.1.100` |
+| DEFENCE | `10.10.10.100` – `10.10.10.200` |
+| CONTAINER | `10.10.30.100` – `10.10.30.200` |
+| PENTEST | `10.10.40.100` – `10.10.40.200` |
+| CLIENT | `10.10.60.100` – `10.10.60.200` |
+
+MANAGEMENT, HONEYPOT ve ISOLATED'da DHCP kapalı, oradaki makinelere IP'yi elle veriyorum. CONTAINER'da `.100` altını boş bırakmamın sebebi Part 4: container'lar kendi IP'lerini o aralıktan alacak.
+
 {{< slideshow >}}
-  {{< slide src="../part-1/img/dhcp-01-dns.png" caption="DNS Resolver lab interface'leri üzerinde dinleyecek şekilde ayarlandı." >}}
-  {{< slide src="../part-1/img/dhcp-03-backend.png" caption="Lease ve reservation oluşmadan Kea DHCP'ye geçiş." >}}
-  {{< slide src="../part-1/img/dhcp-04-pool.png" caption="LAN DHCP pool örneği." >}}
-  {{< slide src="../part-1/img/dhcp-06-container.png" caption="CONTAINER VLAN DHCP pool." >}}
-  {{< slide src="../part-1/img/dhcp-07-client.png" caption="CLIENT VLAN DHCP pool." >}}
+  {{< slide src="../part-1/img/dhcp-01-dns.png" caption="LAN havuzu .50–.100, DNS olarak pfSense ve 8.8.8.8." >}}
+  {{< slide src="../part-1/img/dhcp-02-services.png" caption="ISC DHCP için end-of-life uyarısı." >}}
+  {{< slide src="../part-1/img/dhcp-03-backend.png" caption="Backend Kea DHCP'ye çevriliyor." >}}
+  {{< slide src="../part-1/img/dhcp-04-pool.png" caption="DEFENCE havuzu." >}}
+  {{< slide src="../part-1/img/dhcp-05-defence.png" caption="CONTAINER havuzu." >}}
+  {{< slide src="../part-1/img/dhcp-06-container.png" caption="PENTEST havuzu." >}}
+  {{< slide src="../part-1/img/dhcp-07-client.png" caption="CLIENT havuzu." >}}
 {{< /slideshow >}}
 
-AD geldikten sonra DHCP'yi Windows Server'a taşıyacağım. O noktada pfSense DHCP server değil, relay rolüne geçecek.
+Bu düzen geçici. Active Directory gelince DHCP'yi Windows Server'a taşıyorum, pfSense yalnız istekleri ona iletiyor. O geçiş [Part 10]({{< ref "/homelab/part-10" >}})'da.
 
----
+## Kontrol
 
-## Karşılaştığım Problemler
-
-**VLAN otomatik interface olmuyor.** VLAN tanımlama ve interface assign iki ayrı adım. Bunu ayırmadan firewall ve DHCP tarafı anlamlı hale gelmiyor.
-
-**Geçici allow rule kalıcı olmamalı.** Kurulum için faydalı, ama final policy olarak bırakılırsa segmentasyonun anlamı ciddi şekilde azalır.
-
-**DHCP range planı önemli.** VLAN 30'da macvlan için düşük IP aralığını, DHCP için de `.100+` aralığını ayırdım.
-
-**ISOLATED segmenti sıradan VLAN gibi düşünülmemeli.** Gateway/IP tarafını burada oluşturdum, ama malware-analysis için son karar daha katı izolasyon ve explicit block policy olmalı.
-
----
-
-## Ne Öğrendim?
-
-Segmentasyonun sadece subnet olmadığını öğrendim. VLAN tag, assigned firewall interface, gateway IP, DHCP/static kararı ve firewall policy birlikte çalışıyor.
-
-Bu sırayı net kurmak sonraki troubleshooting'i kolaylaştırdı. Bir VM IP almıyorsa veya route edemiyorsa artık eksik katmanı tek tek kontrol edebiliyorum.
-
----
-
-## Doğrulama Kanıtı
+Bir VM IP alamadığında ya da dışarı çıkamadığında sırayla şu sayfalara bakıyorum:
 
 ```text
 Interfaces -> Assignments
 Interfaces -> <VLAN name>
-Firewall -> Rules -> <VLAN name>
 Services -> DHCP Server
 Status -> DHCP Leases
+Firewall -> Rules -> <VLAN name>
 ```
 
-Her VLAN için beklenen minimum durum:
-
-```text
-Interface pfSense içinde görünür.
-Gateway IP .1/24 olarak atanmıştır.
-Kurulum aşaması allow rule vardır.
-DHCP sadece ihtiyaç olan VLAN'larda açıktır.
-```
-
----
-
-## Sırada Ne Var?
-
-Segmentler hazır. Sırada Docker host, Kali/target, Wazuh, honeypot ve Windows servislerini doğru VLAN'lara yerleştirmek var.
-
----
-
-## Hızlı Referans
-
-```text
-VLAN parent: vtnet1
-Gateway pattern: 10.10.<VLAN>.1/24
-Install DHCP pool: 10.10.<VLAN>.100-200
-Temporary rule: source <VLAN net> -> any
-Final firewall rules: later hardening phase
-```
+Segmentler hazır, içleri boş. [Part 4]({{< ref "/homelab/part-4" >}})'te CONTAINER'a Docker host'u kuruyorum.

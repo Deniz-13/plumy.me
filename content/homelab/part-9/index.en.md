@@ -4,95 +4,74 @@ date: 2026-05-29T12:00:00+03:00
 draft: false
 build:
   list: local
-description: "I build an isolated malware-analysis segment with FLARE-VM, REMnux, Proxmox disk import, boot-order fixes, and planned INetSim validation."
+description: "FLARE-VM and REMnux for malware analysis in VLAN 99. The order for switching Defender off, a REMnux disk that wouldn't boot, and an INetSim plan I haven't tested yet."
 tags: ["homelab", "malware-analysis", "flare-vm", "remnux", "inetsim", "proxmox", "isolation"]
 ShowToc: true
 TocOpen: true
 ---
 
-In [Part 8]({{< ref "/homelab/part-8" >}}), I solved remote access with Tailscale. In this part, I build the malware-analysis segment.
+Everywhere else in the lab I work to get a machine onto the network. VLAN 99 is the reverse: the machines where I'll run malware must not reach the internet or any other VLAN.
 
-This segment has a different philosophy from the rest of the lab. I do not want broad monitoring or domain integration here. I want controlled detonation, local observation, fake internet, and clean snapshots.
-
----
-
-## What I Built
-
-```text
-Segment:     isolated malware-analysis
-Network:     vmbr99 / VLAN 99 design
-FLARE-VM:    10.10.99.20
-REMnux:      10.10.99.10
-Internet:    no final direct path
-SIEM agent:  no
-Status:      FLARE installed, REMnux imported and booted, INetSim validation pending
-```
-
-{{< slideshow >}}
-  {{< slide src="../part-5/img/flare-vm-installed.png" caption="FLARE-VM installed successfully." >}}
-  {{< slide src="../part-5/img/remnux-empty-vm-confirm.png" caption="Empty REMnux VM created first so Proxmox has the VM ID and config file." >}}
-  {{< slide src="../part-5/img/remnux-first-boot.png" caption="REMnux booted after the imported disk was attached and selected in boot order." >}}
-{{< /slideshow >}}
-
----
-
-## Why This Matters
-
-Malware analysis needs a hard boundary. I do not want a sample to reach the real internet, the Windows domain, or the SIEM network by accident.
-
-The intended behavior is:
-
-```text
-FLARE-VM -> REMnux: allowed
-FLARE-VM -> real internet: blocked
-REMnux -> real internet: blocked in final state
-FLARE-VM -> Wazuh/domain/lab VLANs: blocked
-```
-
-REMnux provides fake services through tools like INetSim, so samples can make DNS and HTTP requests without those requests leaving the lab.
-
----
-
-## Topology Slice
+There are two of them. FLARE-VM is the Windows machine where the sample runs. REMnux is the Linux machine that will answer its traffic.
 
 ```text
 FLARE-VM 10.10.99.20
-        |
-        | DNS / HTTP / fake internet
+        |  gateway + DNS
         v
 REMnux 10.10.99.10
         |
-   no real default route in final state
+   (no gateway)
 ```
 
----
+FLARE uses REMnux as its gateway and DNS, not pfSense. The gateway field on REMnux stays empty. When the malware asks for an address, REMnux will answer, and the packet has nowhere else to go.
 
-## Build Steps
+There's no Wazuh agent here either. An agent keeps a connection to Wazuh open all the time, and I don't want an outgoing channel on a network that should be closed. Some malware also changes its behavior when it sees a monitoring tool. I'll watch from inside the machine with Procmon and ProcDOT, and from REMnux for the network side.
 
-### Build FLARE-VM
+## FLARE-VM
 
-FLARE-VM needs a normal Windows base first. During installation, I used VirtIO drivers so Windows could see the disk and network devices.
+| Setting | Value |
+| --- | --- |
+| VM ID / name | 110 / lab-flarevm |
+| OS | Windows 10 22H2 |
+| CPU | 6 vCPU (2 sockets × 3 cores) |
+| RAM | 16 GB |
+| Disk | 128 GB |
+| Firmware | UEFI, q35 |
+| Network | vmbr1 |
+
+FLARE-VM isn't a ready-made image. It's an install script that runs on top of a clean Windows. The script downloads its tools from the internet, so isolation has to come last. In the screen below the network card has no VLAN tag, and the machine goes out through the lab LAN during the install. Before running any sample in it, the card has to get tag `99`.
+
+Windows Setup doesn't see the disk, because the disk is on VirtIO SCSI. I pointed it to `amd64\w10\vioscsi.inf` on the VirtIO ISO, and after Windows booted I installed the `virtio-win-gt-x64` package from the same ISO.
 
 {{< slideshow >}}
-  {{< slide src="../part-5/img/flare-vm-desktop.png" caption="Fresh Windows VM prepared for FLARE-VM installation." >}}
-  {{< slide src="../part-5/img/flare-vm-virtio-drivers.png" caption="VirtIO ISO mounted during setup." >}}
-  {{< slide src="../part-5/img/flare-vm-driver-install.png" caption="VirtIO driver installation inside Windows." >}}
+  {{< slide src="../part-5/img/flare-vm-desktop.png" caption="lab-flarevm hardware: 6 vCPU, 16 GB RAM, vmbr1, no tag." >}}
+  {{< slide src="../part-5/img/flare-vm-virtio-drivers.png" caption="Picking the VirtIO SCSI driver during setup." >}}
+  {{< slide src="../part-5/img/flare-vm-driver-install.png" caption="Installing the remaining VirtIO drivers on the desktop." >}}
 {{< /slideshow >}}
 
-Before the FLARE installer, I disabled update and security features that can break the toolchain install. This is only acceptable because this VM will live behind isolation and snapshots.
+### Turning off updates and Defender
+
+FLARE's tools look malicious to Defender. If it stays on, it can delete files in the middle of the install. In order:
+
+1. `gpedit.msc` → **Windows Update → Configure Automatic Updates** → Disabled
+2. Resource Monitor, `MsMpEng.exe` → **Suspend Process**
+3. Windows Security: real-time, cloud-delivered and sample submission → off
+4. `gpedit.msc` → **Turn off real-time protection** → Enabled
+5. `gpedit.msc` → **Turn off Microsoft Defender Antivirus** → Enabled
+6. Reboot
+
+This is for this VM only. Don't do it on a Windows you use every day.
 
 {{< slideshow >}}
-  {{< slide src="../part-5/img/flare-vm-disable-updates.png" caption="Windows Updates disabled during setup." >}}
-  {{< slide src="../part-5/img/flare-vm-disable-tamper.png" caption="Tamper Protection disabled before running the installer." >}}
+  {{< slide src="../part-5/img/flare-vm-disable-updates.png" caption="Opening gpedit.msc." >}}
+  {{< slide src="../part-5/img/flare-vm-security-settings.png" caption="Configure Automatic Updates → Disabled." >}}
+  {{< slide src="../part-5/img/flare-vm-disable-tamper.png" caption="Suspending MsMpEng.exe, which is Defender itself." >}}
+  {{< slide src="../part-5/img/flare-vm-install-script.png" caption="Three protections off in Windows Security." >}}
+  {{< slide src="../part-5/img/flare-vm-installer-running.png" caption="Turn off real-time protection → Enabled." >}}
+  {{< slide src="../part-5/img/flare-vm-reboot.png" caption="Turn off Microsoft Defender Antivirus → Enabled, then a reboot." >}}
 {{< /slideshow >}}
 
-Snapshot before install:
-
-```text
-clean-windows-before-flare
-```
-
-Install from elevated PowerShell:
+I took a snapshot named `clean-windows-before-flare` so I could come back if something went wrong. The install itself runs in an administrator PowerShell, following the steps in the [FLARE-VM repository](https://github.com/mandiant/flare-vm):
 
 ```powershell
 cd $env:USERPROFILE\Desktop
@@ -106,47 +85,31 @@ Set-ExecutionPolicy Unrestricted -Scope CurrentUser -Force
 ```
 
 {{< slideshow >}}
-  {{< slide src="../part-5/img/flare-vm-install-script.png" caption="FLARE install script prepared on the desktop." >}}
-  {{< slide src="../part-5/img/flare-vm-installer-running.png" caption="FLARE-VM installation running." >}}
-  {{< slide src="../part-5/img/flare-vm-reboot.png" caption="Installer reboot during the process." >}}
+  {{< slide src="../part-5/img/flare-vm-installed.png" caption="The FLARE-VM desktop. INTERNET ENABLED on the wallpaper means isolation is still to come." >}}
 {{< /slideshow >}}
 
-Snapshot after install:
+When it finished I took the second snapshot: `clean-flare-installed`.
 
-```text
-clean-flare-installed
-```
+## REMnux
 
-Important distinction: FLARE-VM installation needs internet access. The tools should be installed before final isolation. After that, the VM should be moved into the isolated network or have its outbound path removed before detonation work.
+| Setting | Value |
+| --- | --- |
+| VM ID / name | 111 / lab-remnux |
+| CPU | 4 vCPU (2 sockets × 2 cores) |
+| RAM | 8 GB |
+| Disk | 128 GB |
+| Network | vmbr1, VLAN 99 |
 
-### Import REMnux QCOW2
-
-REMnux ships as an appliance image, so I imported the QCOW2 into Proxmox.
-
-Download with resume support:
+[REMnux](https://remnux.org) comes as an already installed disk image. Proxmox can only import such an image into an existing VM, so I created an empty one without an ISO first, and then, in the host's shell:
 
 ```bash
 mkdir -p /var/lib/vz/images/remnux
 cd /var/lib/vz/images/remnux
 curl -L -C - --progress-bar -o remnux.qcow2 "<REMNUX_QCOW2_URL>"
-```
-
-Before importing, create an empty VM with the same ID:
-
-```text
-VM ID:   111
-Name:    malware-remnux
-Disk:    empty placeholder / imported disk will become boot disk
-```
-
-This matters because `qm importdisk` imports into an existing VM. Without `/etc/pve/qemu-server/111.conf`, there is no VM config object for the disk metadata.
-
-```bash
 qm importdisk 111 /var/lib/vz/images/remnux/remnux.qcow2 local-zfs
-qm config 111
 ```
 
-Attach the imported disk and set boot order:
+REMnux didn't come up when I started the VM. It was trying to boot from CD-ROM and the network. The imported disk wasn't attached, it sat on the Hardware page as "Unused Disk". I attached it and put it first in the boot order:
 
 ```bash
 qm set 111 --scsihw virtio-scsi-pci
@@ -155,116 +118,57 @@ qm set 111 --boot order=scsi1
 ```
 
 {{< slideshow >}}
-  {{< slide src="../part-5/img/remnux-attach-unused-disk.png" caption="Imported QCOW2 appears as an unused disk before it is attached." >}}
-  {{< slide src="../part-5/img/remnux-first-boot.png" caption="REMnux first boot after fixing disk attachment and boot order." >}}
+  {{< slide src="../part-5/img/remnux-empty-vm-confirm.png" caption="The empty VM before the import: VLAN 99, no ISO." >}}
+  {{< slide src="../part-5/img/remnux-attach-unused-disk.png" caption="Attaching the unused disk as SCSI 1." >}}
+  {{< slide src="../part-5/img/remnux-first-boot.png" caption="REMnux is up." >}}
 {{< /slideshow >}}
 
-### Planned INetSim Configuration
+## A VLAN tag isn't isolation
 
-REMnux final IP:
+VLAN 99 has a leg on pfSense, and at this stage the wide pass rule from the build phase is still there. The tag separates the traffic but doesn't stop it. What stops it is the rules in [Part 11]({{< ref "/homelab/part-11" >}}).
+
+The other option is to keep VLAN 99 off pfSense entirely. On a Proxmox bridge that connects to neither a physical card nor pfSense, a packet has no way out, and a mistake in a firewall rule can't change that:
 
 ```text
-IP:       10.10.99.10
-Gateway:  empty
-DNS:      127.0.0.1 or 10.10.99.10
+auto vmbr99
+iface vmbr99 inet manual
+    bridge-ports none
+    bridge-stp off
+    bridge-fd 0
 ```
 
-Core INetSim settings:
+I built it with `vmbr1` and tag 99. Moving to `vmbr99` before the first real sample would be safer, since these two machines only need to talk to each other.
+
+## INetSim, not tested yet
+
+INetSim runs fake versions of services like DNS and HTTP. When the malware looks up a domain it will always get REMnux's address, and when it connects it will find a fake web server. The network settings I'm planning:
+
+| Machine | IP | Gateway | DNS |
+| --- | --- | --- | --- |
+| FLARE-VM | 10.10.99.20/24 | 10.10.99.10 | 10.10.99.10 |
+| REMnux | 10.10.99.10/24 | empty | 127.0.0.1 |
+
+On REMnux, `/etc/inetsim/inetsim.conf`:
 
 ```text
 service_bind_address    10.10.99.10
 dns_default_ip          10.10.99.10
 ```
 
-Restart or foreground test:
-
 ```bash
 sudo systemctl restart inetsim
-# or
-sudo inetsim
 ```
 
-### Snapshot Discipline
-
-Snapshots are an operational safety rule in this segment:
-
-```text
-clean-windows-before-flare
-clean-flare-installed
-clean-remnux-ready
-snapshot before running a sample
-revert to clean state after analysis
-```
-
-For malware analysis, "I will clean it later" is not a reliable process. Reverting to a known clean state is the process.
-
----
-
-## Problems I Hit
-
-**REMnux did not boot at first.** The VM dropped into SeaBIOS/iPXE because it was trying CD-ROM/network boot instead of the imported disk. Attaching the unused disk and setting the boot order fixed it.
-
-**`qm importdisk` needs an existing VM.** The empty VM is not wasted work; it creates the VM ID and `/etc/pve/qemu-server/<id>.conf` that Proxmox needs.
-
-**Security tooling can be counterproductive in detonation networks.** I deliberately do not install Wazuh here because an agent creates a path out and changes the sample environment.
-
----
-
-## What I Learned
-
-Malware-analysis isolation should be structural, not only rule-based. An internal bridge with no uplink is easier to trust than a firewall rule that says "block everything" but still depends on perfect configuration.
-
-I also learned that appliance imports in Proxmox are config-first operations: VM object first, disk import second, attachment and boot order third.
-
----
-
-## Validation Evidence
-
-FLARE to REMnux checks:
+The checks I'll run on FLARE before the first sample, and what I expect:
 
 ```powershell
-ping 10.10.99.10
-nslookup microsoft.com
-curl http://example.com
-ping 8.8.8.8
+ping 10.10.99.10            # REMnux: OK
+nslookup microsoft.com      # 10.10.99.10
+curl.exe http://example.com # INetSim page
+ping 8.8.8.8                # timeout
+ping 10.10.10.99            # Wazuh: timeout
 ```
 
-Expected final behavior:
+I'll take a snapshot before each sample and go back to the clean state after the analysis. Cleaning up by hand wouldn't tell me what a sample left behind.
 
-```text
-10.10.99.10 reachable
-DNS/HTTP answered by REMnux/INetSim
-8.8.8.8 unreachable
-Wazuh/domain VLANs unreachable
-```
-
-REMnux checks:
-
-```bash
-ip route
-ping 10.10.99.20
-ping 10.10.10.99
-```
-
----
-
-## What This Enables Next
-
-This segment gives me a place for controlled sample analysis, reverse engineering, and fake-internet behavior capture. The remaining work is final INetSim validation and strict snapshot discipline during actual samples.
-
----
-
-## Quick Reference
-
-```powershell
-Unblock-File .\install.ps1
-Set-ExecutionPolicy Unrestricted -Scope CurrentUser -Force
-.\install.ps1
-```
-
-```bash
-qm importdisk 111 /var/lib/vz/images/remnux/remnux.qcow2 local-zfs
-qm set 111 --scsihw virtio-scsi-pci
-qm set 111 --scsi1 local-zfs:vm-111-disk-1
-qm set 111 --boot order=scsi1
-```
+[Part 10]({{< ref "/homelab/part-10" >}}) adds a Windows domain to the lab: Active Directory, DNS and DHCP.

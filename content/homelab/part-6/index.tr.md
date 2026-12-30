@@ -4,70 +4,49 @@ date: 2026-05-28
 draft: false
 build:
   list: local
-description: "SIEM VLAN içinde Wazuh kurdum, Docker host agent ekledim, Docker telemetry açtım ve pfSense loglarını syslog ile yönlendirdim."
+description: "DEFENCE segmentine Wazuh kurdum, Docker host'a agent ekledim, sessizce boş dönen Docker event'lerini düzelttim ve pfSense loglarını syslog ile aldım."
 tags: ["homelab", "wazuh", "siem", "pfsense", "syslog", "docker", "monitoring"]
 ShowToc: true
 TocOpen: true
 ---
 
-[Part 5]({{< ref "/homelab/part-5" >}}) sonunda Kali ve Metasploitable hazırdı. Bu bölümde ilk visibility katmanını ekledim: Wazuh SIEM.
+[Part 5]({{< ref "/homelab/part-5" >}}) sonunda saldıran ve hedef hazırdı ama aralarındaki trafiği kaydeden bir şey yoktu. Bu bölümde Wazuh'u kurup iki kaynak bağlıyorum: agent ile Docker host, syslog ile pfSense.
 
-Amacım her şeyi aynı anda izlemek değildi. Önce Wazuh server, Docker host agent, Docker event collection ve pfSense syslog forwarding düzgün çalışsın istedim.
-
----
-
-## Ne İnşa Ettim?
+Kali ve Metasploitable'a agent kurmadım. Onlar saldıran ve hedef, bıraktıkları izi ağdan ve diğer makinelerin loglarından görmek istiyorum.
 
 ```text
-Wazuh VM:       10.10.10.99
-Segment:        SIEM / VLAN 10
-RAM:            8 GB
-CPU:            4 vCPU
-Disk:           128 GB
-Agent target:   Docker host 10.10.30.100
-Syslog source:  pfSense
+Docker host 10.10.30.100 -- Wazuh agent ----> Wazuh 10.10.10.99
+pfSense -------------------- syslog UDP 514 -> Wazuh 10.10.10.99
 ```
+
+## Wazuh VM
+
+| Özellik | Değer |
+| --- | --- |
+| VM ID / ad | 106 / prod-wazuh |
+| İşletim sistemi | Ubuntu Server 26.04 |
+| CPU | 4 vCPU (2 socket × 2 çekirdek) |
+| RAM | 8 GB |
+| Disk | 128 GB, local-zfs |
+| Network | vmbr1, VLAN 10 |
+| IP | 10.10.10.99 (statik) |
+
+RAM'i 8 GB yaptım, çünkü 4 GB ile dashboard'da bir şey aradığım anda makine swap'e düşüyordu.
+
+Kurulum Docker host'la aynı, tek fark IP'yi elle vermem. Installer'daki varsayılan LVM düzeni burada da diskin yarısını kullanıyor: root 63 GB, 63 GB boşta. Log biriktiren bir makinede bu alan lazım olacak.
 
 {{< slideshow >}}
-  {{< slide src="../part-3/img/wazuh-vm-specs.png" caption="Wazuh VM: 8 GB RAM, 4 vCPU, 128 GB disk." >}}
-  {{< slide src="../part-3/img/wazuh-first-login.png" caption="İlk Wazuh dashboard login." >}}
+  {{< slide src="../part-3/img/wazuh-vm-specs.png" caption="VM özeti: 4 vCPU, 8 GB RAM, 128 GB disk, VLAN 10." >}}
+  {{< slide src="../part-3/img/wazuh-ubuntu-install-01.png" caption="Normal Ubuntu Server." >}}
+  {{< slide src="../part-3/img/wazuh-ubuntu-install-02.png" caption="DHCP'den .100 gelmiş, Manual'a çeviriyorum." >}}
+  {{< slide src="../part-3/img/wazuh-ubuntu-install-03.png" caption="Statik adres 10.10.10.99, gateway 10.10.10.1." >}}
+  {{< slide src="../part-3/img/wazuh-ubuntu-install-04.png" caption="128 GB diskin tamamı, LVM açık." >}}
+  {{< slide src="../part-3/img/wazuh-ubuntu-install-05.png" caption="Root 63 GB, LVM içinde 63 GB boş." >}}
+  {{< slide src="../part-3/img/wazuh-ubuntu-install-06.png" caption="Hostname wazuh, kullanıcı plumy." >}}
+  {{< slide src="../part-3/img/wazuh-ubuntu-install-07.png" caption="OpenSSH seçildi." >}}
 {{< /slideshow >}}
 
----
-
-## Neden Önemli?
-
-Lab sadece saldırı çalıştırmamalı; saldırıların ve sistem değişikliklerinin loglarda nasıl göründüğünü de göstermeli.
-
-Bu bölüm işin plumbing kısmı. Sonraki bölümlerde detection tuning bunun üstüne gelecek.
-
-Wazuh ileride şu soruların merkezi olacak:
-
-```text
-Sysmon bu tekniği yakaladı mı?
-Snort alert gönderdi mi?
-Docker servis restart oldu mu?
-pfSense flow'u logladı mı?
-```
-
----
-
-## Topoloji Kesiti
-
-```text
-Docker host 10.10.30.100 -- Wazuh agent --> Wazuh 10.10.10.99
-pfSense ------------------ syslog UDP 514 --> Wazuh 10.10.10.99
-```
-
-Kali ve Metasploitable'a özellikle agent kurmadım. Attacker/target noise'unu SIEM'e agent ile değil, network ve hedef logları üzerinden gözlemlemek istiyorum.
-
----
-
-## Kurulum Adımları
-
-### Wazuh All-in-One
-
-Jumpbox üzerinden erişim:
+Server, indexer ve dashboard'ı tek makineye kuran all-in-one betiğini kullandım:
 
 ```bash
 ssh -J admin@10.10.1.50 plumy@10.10.10.99
@@ -76,14 +55,21 @@ curl -sO https://packages.wazuh.com/4.14/wazuh-install.sh
 sudo bash ./wazuh-install.sh -a
 ```
 
-Installer sonunda dashboard URL'sini ve üretilen admin parolasını yazdırıyor.
+```text
+INFO: --- Summary ---
+INFO: You can access the web interface https://<wazuh-dashboard-ip>:443
+    User: admin
+    Password: ...
+INFO: Installation finished.
+```
+
+Admin parolası bu özette bir kez yazılıyor, not almadan terminali kapatma.
 
 {{< slideshow >}}
-  {{< slide src="../part-3/img/wazuh-ubuntu-install-03.png" caption="Wazuh VM SIEM VLAN IP'sini alıyor." >}}
-  {{< slide src="../part-3/img/wazuh-ubuntu-install-07.png" caption="SSH açık; jumpbox üzerinden yönetilecek." >}}
+  {{< slide src="../part-3/img/wazuh-first-login.png" caption="İlk giriş: henüz agent yok, alert'ler Wazuh makinesinin kendisinden." >}}
 {{< /slideshow >}}
 
-### Docker Host Agent
+## Docker host'a agent
 
 ```bash
 sudo su
@@ -100,7 +86,7 @@ systemctl daemon-reload
 systemctl enable --now wazuh-agent
 ```
 
-Docker listener:
+Agent host'un kendi loglarını topluyor. Container'ların başlayıp durmasını da görmek için Docker host'taki `/var/ossec/etc/ossec.conf` dosyasına docker-listener'ı ekledim:
 
 ```xml
 <wodle name="docker-listener">
@@ -116,106 +102,41 @@ sudo usermod -aG docker wazuh
 sudo systemctl restart wazuh-agent
 ```
 
-{{< slideshow >}}
-  {{< slide src="../part-3/img/wazuh-agents-dashboard.png" caption="Agent'lar Wazuh dashboard'da görünüyor." >}}
-{{< /slideshow >}}
+### Hata vermeden boş dönen event'ler
 
-### Docker Event Fix
+Agent aktif görünüyordu, `ossec.log` "Starting to listening Docker events" diyordu. Discover'da ise `data.docker.Action:*` araması boştu. Gelen tek şey `dockerd`'nin kendi hata satırlarıydı (`rule.id: 86003`).
 
-Docker listener çalışıyor gibi görünüyordu ama structured event'ler boştu. Eksik bağımlılığın agent host üzerindeki Python Docker modülü olduğunu gördüm.
+docker-listener container event'lerini Python'un `docker` modülüyle okuyor. Modül kurulu değilse dinlemeye başladığını yazıyor ama event üretmiyor. Docker host'ta baktım:
 
 ```bash
 python3 -c "import docker; print(docker.__version__)"
-# ModuleNotFoundError görürsen dependency eksik
-sudo apt update
-sudo apt install -y python3-docker
+# ModuleNotFoundError: No module named 'docker'
+```
+
+`pip install` burada `externally-managed-environment` hatasıyla duruyor, çünkü Ubuntu sistem Python'unu `apt`'e bırakıyor. Agent de sistem Python'unu kullandığı için doğru yer zaten orası:
+
+```bash
+sudo apt update && sudo apt install -y python3-docker
 sudo systemctl restart wazuh-agent
-```
-
-{{< slideshow >}}
-  {{< slide src="../part-3/img/wazuh-docker-events-dockerhost.png" caption="python3-docker sonrası Docker lifecycle event'leri Wazuh içinde." >}}
-{{< /slideshow >}}
-
-### pfSense Syslog
-
-pfSense üzerinde Wazuh agent çalıştırmadım. Bunun yerine logları syslog ile Wazuh'a gönderdim. Wazuh manager tarafında `ossec.conf` içine şu remote listener'ı ekledim:
-
-```xml
-<remote>
-  <connection>syslog</connection>
-  <port>514</port>
-  <protocol>udp</protocol>
-  <allowed-ips>10.10.0.0/16</allowed-ips>
-  <local_ip>10.10.10.99</local_ip>
-</remote>
-```
-
-```bash
-sudo systemctl restart wazuh-manager
-```
-
-Sonra pfSense remote logging ayarını yaptım ve `syslogd` servisini yeniden başlattım.
-
-{{< slideshow >}}
-  {{< slide src="../part-3/img/pfsense-remote-logging.png" caption="pfSense remote logging Wazuh'a yönlendiriliyor." >}}
-  {{< slide src="../part-3/img/wazuh-archives-tail.png" caption="pfSense logları Wazuh archives.log içinde görülüyor." >}}
-{{< /slideshow >}}
-
----
-
-## Karşılaştığım Problemler
-
-**4 GB RAM yetmedi.** All-in-one Wazuh için 4 GB rahat değildi. 8 GB ile dashboard aramaları daha kullanılabilir oldu.
-
-**Docker listener boş event üretti.** `python3-docker` kurulunca structured event'ler gelmeye başladı.
-
-**pfSense syslog sırası önemli.** Wazuh manager restart sonrası pfSense `syslogd` tekrar başlatılmalı.
-
----
-
-## Ne Öğrendim?
-
-Collection'ın visibility demek olmadığını öğrendim. Bir log source tanımlı olabilir, servis çalışıyor görünebilir ve dashboard yine de anlamlı sonuç göstermeyebilir. Collection, decode, indexing ve search aşamalarını ayrı ayrı doğrulamak gerekiyor.
-
-Bu bölümde segmentasyonun değeri de görünmeye başladı. Wazuh SIEM'de, Docker CONTAINER'da, pfSense ikisinin arasında route ediyor. Telemetry path'i tesadüfi değil, açıkça tanımlı.
-
----
-
-## Doğrulama Kanıtı
-
-```bash
-sudo systemctl status wazuh-manager
-sudo systemctl status wazuh-agent
-sudo tail -f /var/ossec/logs/archives/archives.log
-```
-
-Docker event testi:
-
-```bash
 docker restart portainer
 ```
 
-Wazuh query:
+Son satır deneme için. Bir container'ı yeniden başlatınca Discover'da `data.docker.Action`, `data.docker.Type` ve container adı dolu geldi.
 
 ```text
-agent.name:prod-docker
-data.docker.Action:*
+agent.name:docker-host and rule.groups:docker
 ```
 
----
+{{< slideshow >}}
+  {{< slide src="../part-3/img/wazuh-docker-events-dockerhost.png" caption="183 Docker event'i. Üsttekiler WebGoat container'ının healthcheck'i." >}}
+  {{< slide src="../part-3/img/wazuh-agents-dashboard.png" caption="Agent listesi. honeypot, Part 7'de kurulan T-Pot makinesi." >}}
+{{< /slideshow >}}
 
-## Sırada Ne Var?
+## pfSense: agent yerine syslog
 
-SIEM temeli çalışıyor. Sırada Snort IDS ve T-Pot honeypot telemetry var. Böylece lab sadece log üreten sistemlerden değil, attack activity'yi gözlemleyebildiğim bir ortamdan oluşmaya başlayacak.
+pfSense'e de agent kurmayı düşündüm, FreeBSD paket repo'sunu açıp `pkg update` bile çalıştırdım. Sonra vazgeçtim, pfSense zaten loglarını uzak bir syslog sunucusuna gönderebiliyor.
 
----
-
-## Hızlı Referans
-
-```bash
-curl -sO https://packages.wazuh.com/4.14/wazuh-install.sh
-sudo bash ./wazuh-install.sh -a
-```
+Önce Wazuh tarafında dinleyiciyi açtım, `/var/ossec/etc/ossec.conf`:
 
 ```xml
 <remote>
@@ -227,7 +148,37 @@ sudo bash ./wazuh-install.sh -a
 </remote>
 ```
 
-```bash
-sudo apt install -y python3-docker
-sudo systemctl restart wazuh-agent
+Hiçbir kurala uymayan logları da görebilmek için aynı dosyadaki mevcut `<global>` bloğunda arşivi açtım:
+
+```xml
+<logall>yes</logall>
+<logall_json>yes</logall_json>
 ```
+
+Bu iki satır gelen her event'i `/var/ossec/logs/archives/` altına yazıyor, dashboard'a eklemiyor. Kurulumda işe yarıyor ama disk hızlı doluyor. Sorunu bulduktan sonra kapatmak mantıklı. Ayrıntısı [Wazuh'un global ayarlar sayfasında](https://documentation.wazuh.com/current/user-manual/reference/ossec-conf/global.html).
+
+```bash
+sudo systemctl restart wazuh-manager
+sudo grep "Remote syslog allowed" /var/ossec/logs/ossec.log
+# Remote syslog allowed from: '10.10.0.0/16'
+```
+
+Sonra pfSense'te **Status → System Logs → Settings → Remote Logging** altında sunucu olarak `10.10.10.99` yazdım ve system, firewall, DNS, DHCP ve authentication loglarını seçtim.
+
+Sıra burada fark ediyor. pfSense'in `syslogd` servisi, Wazuh dinlemiyorken "Connection refused" alırsa göndermeyi bırakıyor ve kendiliğinden yeniden denemiyor. Wazuh manager'ı her yeniden başlattığımda ardından pfSense'te **Status → Services → syslogd**'yi de yeniden başlatıyorum.
+
+Paketlerin gelip gelmediğine Wazuh makinesinde baktım:
+
+```bash
+sudo tcpdump -i any udp port 514 -nn
+sudo tail -f /var/ossec/logs/archives/archives.log
+```
+
+{{< slideshow >}}
+  {{< slide src="../part-3/img/pfsense-remote-logging.png" caption="pfSense logları 10.10.10.99'a gönderiyor, beş kategori seçili." >}}
+  {{< slide src="../part-3/img/wazuh-archives-tail.png" caption="tcpdump: 10.10.10.1'den Wazuh'a syslog paketleri." >}}
+{{< /slideshow >}}
+
+`tcpdump` paketi gösteriyor ama arşivde satır yoksa sorun `<remote>` bloğunda. İkisi de boşsa pfSense tarafında.
+
+[Part 7]({{< ref "/homelab/part-7" >}})'de bu hatta iki kaynak daha ekliyorum: pfSense üzerinde Snort ve HONEYPOT segmentinde T-Pot.

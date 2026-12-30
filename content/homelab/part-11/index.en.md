@@ -4,335 +4,157 @@ date: 2026-06-02T00:00:00+03:00
 draft: false
 build:
   list: local
-description: "I replace build-phase allow-any rules with explicit pfSense firewall policy for malware isolation, Windows clients, containers, honeypots, pentest access, and management paths."
+description: "pfSense rules written VLAN by VLAN to replace the wide permissions of the build phase. What each segment may reach, where doors are still open, and how Sysmon records got to Wazuh."
 tags: ["homelab", "pfsense", "firewall", "segmentation", "wazuh", "sysmon", "tailscale", "vlan"]
 ShowToc: true
 TocOpen: true
 ---
 
-In [Part 10](../part-10/), I added the Windows identity layer: Active Directory, DNS, DHCP, and a domain-joined client. In this part, I turn the lab from "everything can reach everything while I build" into an explicit firewall policy.
+During the build every VLAN had an "allow everything" rule. Machines pulled updates, downloaded packages and joined the domain, and I never had to ask whether the firewall was in the way. With that rule in place the VLANs don't mean much, though: Kali can reach the domain controller directly.
 
-The goal is not to make the rules fancy. The goal is to make every allowed path explainable.
+In this part I replace it, segment by segment, with what each one needs.
 
----
+## How the rules are read
 
-## What I Built
+pfSense evaluates a rule on the interface where traffic **enters** it. The rule for traffic from the client to the DC lives on the CLIENT tab, not on MANAGEMENT where the DC is. Within a tab it reads from top to bottom and stops at the first match. Replies to a permitted connection don't need a rule of their own.
 
-I replaced the temporary build-phase allow rules with a segmented pfSense policy:
+To keep the rules readable I gave names to the addresses (**Firewall → Aliases**): `DC`, `WAZUH`, `DOCKER`, `n8n`, `JUMPBOX`, `MAC_LAN_IP`, `MAC_TAILSCALE_IP`, `PROXMOX_TAILSCALE_IP`.
 
-```text
-Default posture:  deny by default
-Management:       Tailscale + break-glass LAN/WAN access
-Jumpbox:          Alpine SSH path into Kali
-Client VLAN:      AD, DNS, Wazuh, Windows Update only
-Container VLAN:   Docker host + n8n explicit egress only
-Honeypot VLAN:    Wazuh telemetry only
-Pentest VLAN:     no internet egress
-Isolated VLAN:    no ingress, no egress
+## ISOLATED
+
+The malware segment from [Part 9]({{< ref "/homelab/part-9" >}}) has the shortest rule set. There's one rule on the ISOLATED tab: block everything and log it.
+
+That rule only stops traffic that starts inside. A connection opened from another VLAN towards ISOLATED is evaluated on that VLAN's tab, so I added a "don't go to ISOLATED" rule to the tabs of the other VLANs too. It has to sit above the wide pass rule. Below it, the rule is never reached.
+
+{{< slideshow >}}
+  {{< slide src="img/isolated-interface-block.png" caption="ISOLATED tab: block any to any, with logging." >}}
+  {{< slide src="img/isolated-rules-final.png" caption="The rule on the CLIENT tab that blocks ISOLATED." >}}
+  {{< slide src="img/client-isolated-block-order.png" caption="The block sits above the wide pass rule." >}}
+{{< /slideshow >}}
+
+## Moving the jumpbox to VLAN 10
+
+The Alpine jumpbox had been on LAN since [Part 2]({{< ref "/homelab/part-2" >}}). I gave its network card tag 10, which puts it in DEFENCE, and created a reservation for `10.10.10.50` in Windows DHCP so the address stays put. Windows [refuses a reservation outside the scope's range](https://learn.microsoft.com/en-us/troubleshoot/windows-server/networking/cant-add-dhcp-reservation), and `.50` falls outside the `.100–.200` pool from [Part 10]({{< ref "/homelab/part-10" >}}). Widen the VLAN 10 scope to cover `.50` and add exclusions for the addresses you don't want handed out.
+
+The address in the SSH commands changed as well. `admin@10.10.1.50` from the earlier parts is now `admin@10.10.10.50`.
+
+{{< slideshow >}}
+  {{< slide src="img/jumpbox-dhcp-reservation.png" caption="The reservation for Jumpbox in Windows DHCP." >}}
+  {{< slide src="img/jumpbox-vlan10-ip.png" caption="Alpine gets 10.10.10.50 from 10.10.20.20." >}}
+{{< /slideshow >}}
+
+## Rules by segment
+
+| Segment | Allowed | End of the tab |
+| --- | --- | --- |
+| CLIENT | DC: 53, 88, 123, 135, 389, 445, 49152–65535. WAZUH: 1514, 1515. Anywhere: 80, 443 | block |
+| CONTAINER | n8n: DC 53, anywhere 80/443. DOCKER: DC 53, WAZUH 1514, anywhere 80/443 | block |
+| HONEYPOT | WAZUH: 1514 | block |
+| PENTEST | nothing | block |
+| MANAGEMENT | DC: anywhere 80, 123, 443. WAZUH 1514, 1515 | **still allow** |
+| DEFENCE | jumpbox: pfSense 22, 80, 443 and Kali 22 | **still allow** |
+
+**CLIENT** has the longest list, because domain membership isn't a single port. Besides DNS and Kerberos it needs LDAP, NTP for the clock, SMB for group policy files, and RPC. RPC connects to 135 first and then moves to a port between `49152` and `65535`. I tested on the client after writing the rules:
+
+```cmd
+nltest /dsgetdc:ad.plumy.lab
+gpupdate /force
+whoami /fqdn
 ```
 
 {{< slideshow >}}
-  {{< slide src="img/tailscale-management-plane.png" caption="Tailscale reduced to explicit management paths." >}}
-  {{< slide src="img/client-ad-wazuh-rules.png" caption="CLIENT rules allow only AD, DNS, Wazuh, and update paths." >}}
-  {{< slide src="img/container-explicit-egress.png" caption="Container egress is granted only to named workloads." >}}
+  {{< slide src="img/client-ad-wazuh-rules.png" caption="CLIENT rules with the block at the bottom." >}}
+  {{< slide src="img/client-domain-controller-test.png" caption="The client finds the DC." >}}
+  {{< slide src="img/client-final-block.png" caption="gpupdate and whoami /fqdn work too." >}}
 {{< /slideshow >}}
 
----
+In **CONTAINER** the permissions go by machine name. This is where giving containers their own IPs through macvlan in Part 4 pays off: only n8n and the Docker host reach the internet, the vulnerable apps don't. If I add another container that needs it, I'll write a separate rule.
 
-## Why This Matters
+The client identifier the Docker host sends to DHCP wasn't what I expected, and writing a reservation by hand was a struggle. I accepted the entry the DHCP server had created and defined the `DOCKER` alias from that address.
 
-Segmentation is not only VLANs and subnets. A segment becomes meaningful only when its firewall policy matches its role.
+**HONEYPOT** only talks to Wazuh. No other connection can start from inside, internet included.
 
-During the build phase, broad allow rules were useful. VMs needed updates, installers, domain joins, package pulls, and quick troubleshooting. But leaving those rules in place would erase most of the security value of the architecture.
+**PENTEST** has no way out at all. I get into Kali over SSH through the jumpbox. When I want to scan the honeypot from Kali as in Part 7, I have to add a temporary pass rule on this tab and remove it afterwards.
 
-This pass makes the lab closer to a real environment:
+{{< slideshow >}}
+  {{< slide src="img/container-explicit-egress.png" caption="CONTAINER: permissions for n8n and the Docker host only." >}}
+  {{< slide src="img/honeypot-wazuh-only.png" caption="HONEYPOT: Wazuh 1514 only." >}}
+  {{< slide src="img/pentest-default-deny.png" caption="PENTEST: two block rules, nothing allowed." >}}
+{{< /slideshow >}}
 
-- endpoints can reach domain services, but not the whole lab;
-- Wazuh receives telemetry without becoming a reason for broad access;
-- vulnerable systems stay contained;
-- malware-analysis hosts cannot escape;
-- management access is separated from ordinary network reachability.
+## What's still open
 
----
+In the screenshots, the "Default allow LAN to any" rule from the build phase is still at the bottom of the MANAGEMENT and DEFENCE tabs. As long as it's there, the permissions above it don't restrict anything. The DC, Wazuh and the jumpbox can go anywhere except ISOLATED.
 
-## Topology Slice
+{{< slideshow >}}
+  {{< slide src="img/management-dc-rules.png" caption="MANAGEMENT: the DC rules, with the wide pass rule at the bottom." >}}
+  {{< slide src="img/jumpbox-rules.png" caption="DEFENCE: the jumpbox rules, with the wide pass rule at the bottom." >}}
+{{< /slideshow >}}
+
+Before deleting it I have to write out every path that depends on it. The jumpbox tunnels reach the Docker host, Portainer, n8n and T-Pot through this rule, and Wazuh gets its updates through it. Permissions first, then the delete.
+
+The second gap is the 80 and 443 rules with `*` as the destination. I wrote them for the internet, but `*` covers the inside of the lab too. With these rules a machine in CLIENT can reach the login pages of the Wazuh dashboard and pfSense. The way to close it is a block with destinations `10.10.0.0/16` and `192.168.1.0/24`, placed below the DC and Wazuh permissions and above the 80/443 rules. The same goes for CONTAINER.
+
+## Management paths
+
+Tailscale is my main way to manage the lab. In [Part 8]({{< ref "/homelab/part-8" >}}) I had let in every device in the tailnet. I cut that down to one device, the MacBook:
 
 ```text
-Tailscale / MacBook
-  |-- pfSense management
-  |-- Proxmox management
-  |-- Alpine jumpbox
-  |-- Wazuh dashboard
-
-DEFENCE / MANAGEMENT
-  |-- DC / DNS / DHCP
-  |-- Wazuh
-  |-- Alpine jumpbox
-
-CLIENT
-  |-- Windows client with Wazuh agent and Sysmon
-
-CONTAINER
-  |-- Docker host
-  |-- n8n
-  |-- vulnerable containers
-
-PENTEST
-  |-- Kali
-  |-- vulnerable target
-
-HONEYPOT
-  |-- T-Pot
-
-ISOLATED
-  |-- FLARE-VM
-  |-- REMnux
+MAC_TAILSCALE_IP -> This Firewall          22, 80, 443
+MAC_TAILSCALE_IP -> JUMPBOX                22
+MAC_TAILSCALE_IP -> WAZUH                  443
+MAC_TAILSCALE_IP -> PROXMOX_TAILSCALE_IP   22, 8006
+any              -> ISOLATED               block
+any              -> any                    block
 ```
 
----
+The Proxmox line doesn't do much. Proxmox has its own Tailscale, and the Mac connects to it without going through pfSense.
 
-## Build Steps
+There are two fallback paths in case Tailscale is down. On the WAN tab, only the MacBook's home network address can reach pfSense's SSH and web ports. WAN here is the network at home, not the internet. On the LAN side there's pfSense's anti-lockout rule and LAN's wide pass rule. That rule is on the cleanup list too.
 
-### Isolate VLAN 99
+{{< slideshow >}}
+  {{< slide src="img/tailscale-management-plane.png" caption="Tailscale: one device, specific destinations, then a block." >}}
+  {{< slide src="img/wan-break-glass.png" caption="WAN: only the MacBook to pfSense." >}}
+  {{< slide src="img/lan-break-glass.png" caption="LAN: anti-lockout, the MacBook rules, and the wide pass rule that's still there." >}}
+{{< /slideshow >}}
 
-The malware-analysis segment is the strictest policy in the lab. It is not a normal user or server network.
+## Getting Sysmon records into Wazuh
+
+After tightening the firewall I wanted to see whether the client still sent records to Wazuh, and I needed Sysmon for the attack tests that come next. By default, Windows' own logs don't record which program started which. Sysmon does.
+
+I downloaded it from [Microsoft's page](https://learn.microsoft.com/en-us/sysinternals/downloads/sysmon) and installed it on the client in an administrator PowerShell:
+
+```powershell
+.\Sysmon64.exe -accepteula -i
+Get-Service Sysmon64
+```
+
+Then I added the Sysmon channel to the `ossec.conf` of the Wazuh agent on the client, inside `<ossec_config>`. That's the agent's file on Windows, not the one on the manager:
+
+```xml
+<localfile>
+  <location>Microsoft-Windows-Sysmon/Operational</location>
+  <log_format>eventchannel</log_format>
+</localfile>
+```
+
+```powershell
+Restart-Service WazuhSvc
+Get-Service WazuhSvc
+```
+
+A search in Discover returned 16 records:
 
 ```text
-ISOLATED -> any: blocked
-Other VLANs -> ISOLATED: blocked
+agent.name:client1 AND data.win.system.providerName:"Microsoft-Windows-Sysmon"
 ```
 
 {{< slideshow >}}
-  {{< slide src="img/isolated-interface-block.png" caption="ISOLATED interface deny rule." >}}
-  {{< slide src="img/isolated-rules-final.png" caption="Final ISOLATED rules: no egress." >}}
-  {{< slide src="img/client-isolated-block-order.png" caption="Block rules must sit above broad allow rules while migrating each VLAN." >}}
+  {{< slide src="img/sysmon-service-running.png" caption="The Sysmon64 service is running." >}}
+  {{< slide src="img/sysmon-wazuh-eventchannel.png" caption="The Sysmon channel in the agent's ossec.conf." >}}
+  {{< slide src="img/sysmon-discover-events.png" caption="16 Sysmon records from client1." >}}
 {{< /slideshow >}}
 
-The important design point is simple: malware-analysis isolation should not depend on memory or discipline. If I forget what a host is doing, the network path should still be closed.
+Records are arriving, so the path is open. I installed Sysmon without a configuration file and haven't chosen which events it should record yet.
 
-### Move the Jumpbox Into the Management Path
-
-The Alpine VM started as early build infrastructure. After the lab matured, I moved it into the management side and gave it a stable address.
-
-```text
-Jumpbox: 10.10.10.50
-Role:    controlled SSH pivot
-```
-
-{{< slideshow >}}
-  {{< slide src="img/jumpbox-vlan10-ip.png" caption="Alpine jumpbox moved into the management/defence side with a stable IP." >}}
-  {{< slide src="img/jumpbox-rules.png" caption="Jumpbox rules: pfSense management and SSH into Kali." >}}
-{{< /slideshow >}}
-
-The jumpbox is not a replacement for Tailscale. Tailscale is the remote access plane; the jumpbox is the internal administrative pivot.
-
-### Harden Management and Domain Services
-
-The management side contains the DC, Wazuh, and jumpbox, so I kept it useful but not wide open.
-
-```text
-DC -> Internet:     update/NTP only
-DC -> Wazuh:        reserved telemetry path
-Jumpbox -> pfSense: SSH/HTTPS
-Jumpbox -> Kali:    SSH
-Management -> ISOLATED: blocked
-```
-
-{{< slideshow >}}
-  {{< slide src="img/management-dc-rules.png" caption="Management and DC rules after replacing broad access with explicit paths." >}}
-{{< /slideshow >}}
-
-In Part 10, I prepared the Wazuh agent baseline on the Windows DC and client. The important firewall decision here is that telemetry paths are explicit, not hidden behind any-any access.
-
-### Restrict the Client VLAN
-
-The Windows client needs the domain controller and Wazuh, not every lab segment.
-
-```text
-CLIENT -> DC:     DNS, NTP, Kerberos, LDAP, SMB, RPC
-CLIENT -> Wazuh:  Wazuh agent traffic
-CLIENT -> Internet: Windows Update HTTP/HTTPS
-CLIENT -> ISOLATED: blocked
-CLIENT -> everything else: blocked
-```
-
-{{< slideshow >}}
-  {{< slide src="img/client-ad-wazuh-rules.png" caption="CLIENT can reach domain and telemetry services." >}}
-  {{< slide src="img/client-final-block.png" caption="The final CLIENT rule blocks unused traffic." >}}
-{{< /slideshow >}}
-
-This keeps the Windows endpoint realistic enough for AD and Sysmon work while preventing it from becoming a free pivot into the rest of the lab.
-
-### Restrict Honeypot Egress
-
-The honeypot segment should be observed, not trusted.
-
-```text
-HONEYPOT -> Wazuh: TCP 1514
-HONEYPOT -> ISOLATED: blocked
-HONEYPOT -> everything else: blocked
-```
-
-{{< slideshow >}}
-  {{< slide src="img/honeypot-wazuh-only.png" caption="HONEYPOT can send telemetry to Wazuh and nothing else." >}}
-{{< /slideshow >}}
-
-This makes T-Pot a sensor island. It can report what it sees, but it does not get general access to the lab or the internet.
-
-### Restrict Container Egress
-
-The Docker host needs updates and image pulls. n8n needs outbound web access. Vulnerable containers do not need internet access.
-
-```text
-Docker host -> Wazuh: TCP 1514
-Docker host -> DC:    DNS
-Docker host -> Web:   HTTP/HTTPS
-n8n -> DC:            DNS
-n8n -> Web:           HTTP/HTTPS
-Other containers:     blocked by default
-```
-
-{{< slideshow >}}
-  {{< slide src="img/container-explicit-egress.png" caption="Only Docker host and n8n receive explicit outbound access." >}}
-{{< /slideshow >}}
-
-The useful rule here is simple: container egress is not granted to the whole VLAN. It is granted per named workload.
-
-### Lock Down the Pentest VLAN
-
-Kali does not need direct internet access for this lab stage. I use the MacBook for research and downloads, then reach Kali through the jumpbox.
-
-```text
-Jumpbox -> Kali: SSH allowed
-Kali -> Internet: blocked
-PENTEST -> ISOLATED: blocked
-PENTEST -> everything else: blocked
-```
-
-{{< slideshow >}}
-  {{< slide src="img/pentest-default-deny.png" caption="PENTEST has no broad outbound access." >}}
-{{< /slideshow >}}
-
-This keeps Kali as an attack VM inside the lab, not as a general-purpose workstation.
-
-### Define Management and Break-Glass Access
-
-Tailscale is the primary management plane. LAN and WAN access are only fallback paths from my MacBook.
-
-```text
-MacBook over Tailscale -> pfSense SSH/HTTPS
-MacBook over Tailscale -> Proxmox SSH/8006
-MacBook over Tailscale -> Wazuh HTTPS
-MacBook over Tailscale -> Jumpbox SSH
-Tailscale -> ISOLATED: blocked
-Tailscale -> everything else: blocked
-```
-
-{{< slideshow >}}
-  {{< slide src="img/tailscale-management-plane.png" caption="Tailscale limited to management destinations." >}}
-  {{< slide src="img/wan-break-glass.png" caption="WAN break-glass access limited to the MacBook alias." >}}
-  {{< slide src="img/lan-break-glass.png" caption="LAN kept as a local fallback path, not general lab access." >}}
-{{< /slideshow >}}
-
-The design choice is intentional: management should be tied to authenticated access and known admin hosts, not just physical presence on the home network.
-
----
-
-## Problems I Hit
-
-**Interface direction matters.** pfSense evaluates rules on the interface where traffic enters. A CLIENT-to-DC rule belongs on CLIENT, not on the DC's interface.
-
-**"This Firewall" is broader than an interface address.** For tight management rules, `LAN address` or `WAN address` can be more precise than `This Firewall`.
-
-**Tailscale is an interface, not a source object.** On the Tailscale tab, the source is still an IP or alias such as my MacBook's Tailscale IP.
-
-**DHCP reservations can be annoying with unusual client identifiers.** For the Docker host, I accepted the stable reservation the server created and used that address in aliases.
-
-**Pass rules can accidentally become policy documentation only.** Until the default allow rule is removed or superseded, explicit rules do not enforce much. The final deny rule is what makes the allow list meaningful.
-
----
-
-## What I Learned
-
-Firewall hardening is mostly about direction and ownership. Each VLAN needed a clear answer to three questions:
-
-```text
-What is this segment allowed to consume?
-What is this segment allowed to publish?
-What should never be reachable from here?
-```
-
-I also learned that telemetry needs to be treated as a first-class path. Wazuh access should be intentionally allowed from each relevant segment, not accidentally inherited from a broad rule.
-
-The biggest mindset shift was separating convenience from architecture. Build-phase access is useful, but it should have an expiry date.
-
----
-
-## Validation Evidence
-
-I validated the rules with practical reachability checks:
-
-```text
-Kali reachable only through the jumpbox by SSH
-Kali direct internet access blocked
-CLIENT domain discovery still works
-CLIENT Wazuh/Sysmon telemetry reaches Wazuh
-HONEYPOT can report to Wazuh
-Docker host and n8n retain only their required egress
-ISOLATED remains unreachable from routed lab segments
-Tailscale management paths still work
-```
-
-{{< slideshow >}}
-  {{< slide src="img/client-domain-controller-test.png" caption="CLIENT can still find the domain controller after the firewall pass." >}}
-{{< /slideshow >}}
-
-### Sysmon Telemetry Smoke Test
-
-Before moving into attack simulation, I confirmed that endpoint telemetry still reaches Wazuh after hardening.
-
-On the Windows client, I installed Sysmon, added the Sysmon Operational channel to the Wazuh agent configuration, restarted the agent, and generated a small PowerShell process event.
-
-In Wazuh Discover, this query returned events from `client1`:
-
-```text
-data.win.system.providerName:"Microsoft-Windows-Sysmon"
-```
-
-The events included `powershell.exe`, parent process metadata, and the client agent identity. This is not detection engineering yet. It only proves the telemetry path survived the firewall change.
-
----
-
-## What This Enables Next
-
-The lab now has identity, endpoint telemetry, network telemetry, and firewall segmentation. Part 12 will move into controlled attack simulation and reporting: run a small set of Atomic Red Team tests, collect the Wazuh/Sysmon events, and explain what the detections actually show.
-
----
-
-## Quick Reference
-
-```text
-Default rule model:
-  allow required service paths
-  block ISOLATED explicitly
-  block everything else
-```
-
-```text
-Core telemetry:
-  CLIENT   -> WAZUH TCP 1514
-  DC       -> WAZUH TCP 1514
-  DOCKER   -> WAZUH TCP 1514
-  HONEYPOT -> WAZUH TCP 1514
-```
-
-```text
-Core identity:
-  CLIENT -> DC DNS/Kerberos/LDAP/SMB/RPC
-```
-
-```text
-Management:
-  MacBook Tailscale IP -> pfSense / Proxmox / Wazuh / Jumpbox
-  MacBook LAN/WAN IP   -> pfSense break-glass only
-```
+In Part 12 I'll run a few attack techniques with Atomic Red Team and see which ones Wazuh notices. Before that, the wide pass rules in MANAGEMENT and DEFENCE have to go.

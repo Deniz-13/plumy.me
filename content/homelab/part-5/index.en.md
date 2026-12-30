@@ -4,172 +4,136 @@ date: 2026-05-25
 draft: false
 build:
   list: local
-description: "I add the first attacker and target machines, import Metasploitable into Proxmox, install Kali, and validate access inside VLAN 40."
+description: "I imported Metasploitable from a ready-made disk image, fixed a disk that wouldn't start on ZFS, installed Kali, and made a macOS route survive reboots."
 tags: ["homelab", "kali", "metasploitable", "proxmox", "pentest", "vlan", "zfs"]
 ShowToc: true
 TocOpen: true
 ---
 
-In [Part 4]({{< ref "/homelab/part-4" >}}), I created the Docker platform. In this part, I add the first classic offensive-security pair: Kali as the attacker and Metasploitable as the intentionally vulnerable target.
-
-Both machines live in the PENTEST VLAN. This keeps practice traffic away from the rest of the lab until I deliberately allow a path through pfSense.
-
----
-
-## What I Built
-
-```text
-Segment:          PENTEST
-VLAN:             40
-Gateway:          10.10.40.1
-Kali IP:          10.10.40.102
-Metasploitable:   10.10.40.100
-```
-
-{{< slideshow >}}
-  {{< slide src="../part-2/img/kali-vm-config.png" caption="Kali VM network configuration: vmbr1 with VLAN tag 40." >}}
-  {{< slide src="../part-2/img/metas-08-check-config.png" caption="Metasploitable VM hardware: disk on local-zfs and network on VLAN 40." >}}
-{{< /slideshow >}}
-
----
-
-## Why This Matters
-
-A cybersecurity lab needs targets, but target placement matters. Metasploitable should not sit on a management LAN or a production-like domain segment. It belongs in a controlled attack segment where I decide which paths exist.
-
-This lets later firewall work become meaningful:
-
-```text
-PENTEST -> HONEYPOT     allowed for testing
-PENTEST -> CLIENT       controlled attack simulations only
-PENTEST -> SIEM         usually blocked except explicit management paths
-```
-
----
-
-## Topology Slice
+Two machines join the PENTEST segment in this part: Kali as the attacker, and Metasploitable 2, which is vulnerable on purpose. They share a VLAN and see each other directly. Anything leaving the segment has to go through pfSense.
 
 ```text
 PENTEST VLAN 40 / 10.10.40.0/24
-        |
         |-- Kali Linux          10.10.40.102
         |-- Metasploitable 2    10.10.40.100
-        |
 pfSense gateway: 10.10.40.1
 ```
 
----
+## Metasploitable: a disk, not an ISO
 
-## Build Steps
+| Setting | Value |
+| --- | --- |
+| VM ID / name | 104 / vuln-metasploitable |
+| CPU | 1 vCPU |
+| RAM | 1 GB |
+| Disk | 32 GB, local-zfs |
+| Network | vmbr1, VLAN 40 |
+| IP | 10.10.40.100 (DHCP) |
 
-### Import Metasploitable
+Metasploitable ships as a ready-made VMware disk, there is no ISO to install from. I created an empty VM and prepared the disk on Proxmox itself. For quick access I have this alias on the laptop:
 
-Metasploitable ships as a ready disk image, not as a normal ISO installer. The Proxmox flow is:
-
-```text
-Create empty VM -> download image -> import disk -> attach disk -> set boot order
+```sshconfig
+Host proxmox
+    HostName 192.168.1.10
+    User root
 ```
 
-On Proxmox:
+My first attempt was to convert the disk to `qcow2` and write it into the VM config by hand:
 
 ```bash
 cd /var/lib/vz/images/104
 wget https://downloads.metasploit.com/data/metasploitable/metasploitable-linux-2.0.0.zip
 unzip metasploitable-linux-2.0.0.zip
-qm importdisk 104 Metasploitable.vmdk local-zfs
+cd Metasploitable2-Linux
+qemu-img convert -f vmdk Metasploitable.vmdk -O qcow2 Metasploitable.qcow2
+mv Metasploitable.qcow2 ../
+vi /etc/pve/qemu-server/104.conf
+```
+
+```text
+virtio0: local-zfs:104/Metasploitable.qcow2,iothread=1,size=32G
 ```
 
 {{< slideshow >}}
-  {{< slide src="../part-2/img/metas-vm-hardware.png" caption="Metasploitable VM created without a normal installer disk." >}}
-  {{< slide src="../part-2/img/metas-01-wget.png" caption="Downloading the Metasploitable archive on the Proxmox host." >}}
-  {{< slide src="../part-2/img/metas-04.png" caption="Importing the VMDK into Proxmox storage with qm importdisk." >}}
-  {{< slide src="../part-2/img/metas-07.png" caption="Imported disk attached to the VM and placed in the boot order." >}}
+  {{< slide src="../part-2/img/metas-vm-hardware.png" caption="The empty VM's hardware and the hand-written disk line." >}}
+  {{< slide src="../part-2/img/metas-01-wget.png" caption="Downloading the zip on Proxmox." >}}
+  {{< slide src="../part-2/img/metas-02-unzip.png" caption="Unpacking it." >}}
+  {{< slide src="../part-2/img/metas-03.png" caption="Converting vmdk to qcow2." >}}
+  {{< slide src="../part-2/img/metas-04.png" caption="Moving the file one directory up." >}}
+  {{< slide src="../part-2/img/metas-05.png" caption="The directory that holds the VM configs." >}}
+  {{< slide src="../part-2/img/metas-06.png" caption="Opening 104.conf." >}}
+  {{< slide src="../part-2/img/metas-07.png" caption="The wrong line: virtio0 points to a file name." >}}
+  {{< slide src="../part-2/img/metas-08-check-config.png" caption="The same line as seen in the UI." >}}
 {{< /slideshow >}}
 
-### Fix the ZFS Volume Reference
-
-The first boot failed with:
+The VM didn't start:
 
 ```text
 TASK ERROR: unable to parse zfs volume name '104/Metasploitable.qcow2'
 ```
 
-The disk existed, but the VM config referenced it incorrectly. ZFS expects the `vm-<id>-disk-<n>` naming format.
+`local-zfs` isn't a directory of files. Each disk is a ZFS volume with a name like `vm-104-disk-1`. Writing a file path there can't work, Proxmox has to import the disk as a volume:
 
 ```bash
+qm importdisk 104 /var/lib/vz/images/104/Metasploitable.qcow2 local-zfs
 zfs list | grep 104
-vi /etc/pve/qemu-server/104.conf
 ```
 
-Correct disk line:
+```text
+rpool/data/vm-104-disk-0    56K   880G    56K  -
+rpool/data/vm-104-disk-1  1.19G   880G  1.19G  -
+```
+
+`disk-0` is the empty disk created with the VM. `disk-1` is the one with data in it, so I pointed the config there:
 
 ```text
 virtio0: local-zfs:vm-104-disk-1,iothread=1,size=32G
 ```
 
 {{< slideshow >}}
-  {{< slide src="../part-2/img/metas-zfs-fix-01.png" caption="The ZFS parse error shown during VM start." >}}
-  {{< slide src="../part-2/img/metas-zfs-fix-02.png" caption="Correcting the VM disk reference inside 104.conf." >}}
-  {{< slide src="../part-2/img/metas-zfs-fix-03.png" caption="zfs list confirms the real volume name." >}}
+  {{< slide src="../part-2/img/metas-zfs-fix-01.png" caption="Importing the disk into ZFS with qm importdisk." >}}
+  {{< slide src="../part-2/img/metas-zfs-fix-02.png" caption="zfs list: the volume with data is vm-104-disk-1." >}}
+  {{< slide src="../part-2/img/metas-zfs-fix-03.png" caption="The corrected virtio0 line in 104.conf." >}}
 {{< /slideshow >}}
 
-### Install Kali
-
-Kali used the normal graphical installer. The important Proxmox setting is the same: `vmbr1` with VLAN tag `40`.
-
-{{< slideshow >}}
-  {{< slide src="../part-2/img/kali-install-01.png" caption="Kali graphical installer start." >}}
-  {{< slide src="../part-2/img/kali-install-06.png" caption="Guided disk partitioning for the Kali VM." >}}
-  {{< slide src="../part-2/img/kali-install-10.png" caption="Kali software selection." >}}
-  {{< slide src="../part-2/img/kali-install-13.png" caption="Kali installation complete in the PENTEST VLAN." >}}
-{{< /slideshow >}}
-
-### Make the Lab Route Persistent on macOS
-
-Early in the lab, I used a local route from my Mac to reach `10.10.0.0/16` through the home-side path. Routes added with `route add` disappear after reboot, so I made the route persistent with a LaunchDaemon.
+`qm importdisk` accepts the vmdk directly too, so the `qemu-img` step wasn't needed. Once the VM was up I checked its web page through the jumpbox:
 
 ```bash
-sudo route -n add -net 10.10.0.0/16 192.168.1.87
-netstat -rn | grep 10.10
+ssh -L 8081:10.10.40.100:80 admin@10.10.1.50
+# http://localhost:8081
 ```
 
-The persistent file lives at:
+## Kali
 
-```text
-/Library/LaunchDaemons/com.homelab.route.plist
-```
+| Setting | Value |
+| --- | --- |
+| VM ID / name | 105 / prod-kali |
+| CPU | 4 vCPU (2 sockets × 2 cores) |
+| RAM | 4 GB |
+| Disk | 64 GB, local-zfs |
+| Network | vmbr1, VLAN 40 |
+| IP | 10.10.40.102 (DHCP) |
 
-And runs:
+Kali is a normal ISO install: default partitioning on one disk, Xfce, and the default tool set.
 
-```text
-/sbin/route -n add -net 10.10.0.0/16 192.168.1.87
-```
+{{< slideshow >}}
+  {{< slide src="../part-2/img/kali-vm-config.png" caption="Kali VM summary: vmbr1, VLAN tag 40." >}}
+  {{< slide src="../part-2/img/kali-install-01.png" caption="Graphical install." >}}
+  {{< slide src="../part-2/img/kali-install-02.png" caption="Hostname: kali." >}}
+  {{< slide src="../part-2/img/kali-install-03.png" caption="Creating the user." >}}
+  {{< slide src="../part-2/img/kali-install-04.png" caption="Setting the password." >}}
+  {{< slide src="../part-2/img/kali-install-05.png" caption="Guided partitioning, entire disk." >}}
+  {{< slide src="../part-2/img/kali-install-06.png" caption="All files in one partition." >}}
+  {{< slide src="../part-2/img/kali-install-07.png" caption="Result: 65 GB ext4 and 3.5 GB swap." >}}
+  {{< slide src="../part-2/img/kali-install-08.png" caption="Confirming the disk write." >}}
+  {{< slide src="../part-2/img/kali-install-09.png" caption="Xfce and the default tools." >}}
+  {{< slide src="../part-2/img/kali-install-10.png" caption="Installing GRUB." >}}
+  {{< slide src="../part-2/img/kali-install-11.png" caption="GRUB goes to /dev/sda." >}}
+  {{< slide src="../part-2/img/kali-install-12.png" caption="Installation finished." >}}
+  {{< slide src="../part-2/img/kali-install-13.png" caption="First login screen." >}}
+{{< /slideshow >}}
 
-This route is later replaced by Tailscale for remote access. Still, documenting it matters because it explained why access broke after a Mac reboot.
-
----
-
-## Problems I Hit
-
-**Ready-made VM images are not ISO installs.** I had to create an empty VM first, import the disk, attach it, and set the boot order.
-
-**The ZFS disk reference was wrong.** Proxmox had the disk, but the VM config referenced the filename instead of the ZFS volume name.
-
-**macOS routes are not persistent.** `route add` solved access only until reboot. For repeatable local access, it needed a LaunchDaemon.
-
----
-
-## What I Learned
-
-The PENTEST VLAN gives me a safe place for noisy tools and vulnerable systems. Kali and Metasploitable can talk directly to each other, while pfSense controls whether that traffic can leave the segment.
-
-I also got a practical Proxmox lesson: storage backends matter. Importing a disk onto ZFS is not just copying a file; the VM config must point to the correct ZFS volume name.
-
----
-
-## Validation Evidence
-
-From Kali:
+To check from Kali that the two machines see each other:
 
 ```bash
 ip addr
@@ -178,33 +142,51 @@ ping -c 3 10.10.40.100
 nmap -sV 10.10.40.100
 ```
 
-Metasploitable web access through the jumpbox:
+## The route that didn't survive a reboot
 
-```bash
-ssh -L 8081:10.10.40.100:80 admin@10.10.1.50
-# browser: http://localhost:8081
-```
-
----
-
-## What This Enables Next
-
-With an attacker and a vulnerable target in place, I can now add SIEM visibility and start checking whether logs, IDS alerts, and later detection rules actually observe the activity.
-
----
-
-## Quick Reference
-
-```bash
-qm importdisk 104 Metasploitable.vmdk local-zfs
-zfs list | grep 104
-vi /etc/pve/qemu-server/104.conf
-```
+After a day of everything working I came back to the lab and couldn't reach a single machine:
 
 ```text
-virtio0: local-zfs:vm-104-disk-1,iothread=1,size=32G
+ssh: connect to host 10.10.1.50 port 22: Operation timed out
+```
+
+Nothing had changed on pfSense. The problem was my laptop: `netstat -rn | grep 10.10` came back empty. On macOS a route added with `route add` lives only in the running system and is gone after a reboot.
+
+This time I used a `/16`, so one line covers LAN and all seven VLANs. To make it permanent I wrote a LaunchDaemon that runs the command at boot, `/Library/LaunchDaemons/com.homelab.route.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.homelab.route</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/sbin/route</string>
+        <string>-n</string>
+        <string>add</string>
+        <string>-net</string>
+        <string>10.10.0.0/16</string>
+        <string>192.168.1.87</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
 ```
 
 ```bash
-ssh -L 8081:10.10.40.100:80 admin@10.10.1.50
+plutil -lint /Library/LaunchDaemons/com.homelab.route.plist
+sudo chown root:wheel /Library/LaunchDaemons/com.homelab.route.plist
+sudo chmod 644 /Library/LaunchDaemons/com.homelab.route.plist
+sudo launchctl load /Library/LaunchDaemons/com.homelab.route.plist
+netstat -rn | grep 10.10
+# 10.10/16   192.168.1.87   UGSc   en0
 ```
+
+`launchctl load` is the old syntax, the current form is `sudo launchctl bootstrap system <plist>`. If you added the route by hand first, a `File exists` message is normal. The daemon runs once at boot, and if the network isn't ready at that moment the route may not be added, so I check with `netstat` after a reboot.
+
+I remove this daemon in [Part 8]({{< ref "/homelab/part-8" >}}) when I move to Tailscale. Away from home, the same route breaks things.
+
+Attacker and target are ready, but nothing sees what passes between them. In [Part 6]({{< ref "/homelab/part-6" >}}) I install Wazuh.

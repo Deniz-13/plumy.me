@@ -4,93 +4,74 @@ date: 2026-05-29T12:00:00+03:00
 draft: false
 build:
   list: local
-description: "İzole malware-analysis segmentini kurdum: FLARE-VM, REMnux QCOW2 import, boot-order troubleshooting ve planlanan INetSim doğrulaması."
+description: "Zararlı yazılım analizi için FLARE-VM ve REMnux'u VLAN 99'a kurdum. Defender'ı kapatma sırası, REMnux diskinin boot etmemesi ve henüz denemediğim INetSim planı."
 tags: ["homelab", "malware-analysis", "flare-vm", "remnux", "inetsim", "proxmox", "isolation"]
 ShowToc: true
 TocOpen: true
 ---
 
-[Part 8]({{< ref "/homelab/part-8" >}}) ile remote access hazırdı. Bu bölümde malware-analysis segmentini kurdum.
+Lab'in geri kalanında bir makineyi ağa bağlamak için uğraşıyorum. VLAN 99'da tersi geçerli: zararlı yazılım çalıştıracağım makineler ne internete ne diğer VLAN'lara ulaşabilmeli.
 
-Bu segmentin mantığı lab'in geri kalanından farklı: domain yok, SIEM agent yok, final durumda gerçek internet yok. Controlled detonation, fake internet ve snapshot disiplini var.
-
----
-
-## Ne İnşa Ettim?
-
-```text
-Segment:     isolated malware-analysis
-Network:     vmbr99 / VLAN 99 design
-FLARE-VM:    10.10.99.20
-REMnux:      10.10.99.10
-Internet:    final state'te yok
-SIEM agent:  yok
-Status:      FLARE kuruldu, REMnux import/boot edildi, INetSim validation pending
-```
-
-{{< slideshow >}}
-  {{< slide src="../part-5/img/flare-vm-installed.png" caption="FLARE-VM kurulumu tamamlandı." >}}
-  {{< slide src="../part-5/img/remnux-empty-vm-confirm.png" caption="REMnux import öncesi boş VM oluşturuldu." >}}
-  {{< slide src="../part-5/img/remnux-first-boot.png" caption="Imported disk boot order'a alınınca REMnux boot etti." >}}
-{{< /slideshow >}}
-
----
-
-## Neden Önemli?
-
-Malware analysis için izolasyonun yapısal olması gerektiğini düşünüyorum. Sample gerçek internete, domain'e veya SIEM VLAN'a yanlışlıkla erişmemeli.
-
-```text
-FLARE-VM -> REMnux: allowed
-FLARE-VM -> real internet: blocked
-REMnux -> real internet: final state'te blocked
-FLARE-VM -> Wazuh/domain/lab VLANs: blocked
-```
-
-REMnux, INetSim gibi araçlarla fake internet sağlar. Böylece malware DNS/HTTP isteği atabilir ama bu trafik gerçek dünyaya çıkmaz.
-
----
-
-## Topoloji Kesiti
+İki makine var. FLARE-VM, örneğin çalışacağı Windows. REMnux, onun trafiğini karşılayacak Linux.
 
 ```text
 FLARE-VM 10.10.99.20
-        |
-        | DNS / HTTP / fake internet
+        |  gateway + DNS
         v
 REMnux 10.10.99.10
         |
-   final state'te gerçek default route yok
+   (no gateway)
 ```
 
----
+FLARE'in gateway'i ve DNS'i pfSense yerine REMnux. REMnux'un gateway alanı boş. Zararlı yazılım bir adres sorduğunda cevabı REMnux verecek, paketin gidecek başka yeri olmayacak.
 
-## Kurulum Adımları
+Burada Wazuh agent da yok. Agent, Wazuh'a sürekli açık bir bağlantı tutuyor. Kapalı olması gereken ağda dışarıya giden bir kanal istemiyorum. Bazı zararlılar izleme aracı görünce davranışını da değiştiriyor. Olanı makinenin içinden Procmon ve ProcDOT ile, ağ tarafını REMnux'tan izleyeceğim.
 
-### FLARE-VM
+## FLARE-VM
 
-Önce temiz bir Windows base kurdum. Kurulum sırasında Windows'un disk ve network cihazlarını görebilmesi için VirtIO driver yükledim.
+| Özellik | Değer |
+| --- | --- |
+| VM ID / ad | 110 / lab-flarevm |
+| İşletim sistemi | Windows 10 22H2 |
+| CPU | 6 vCPU (2 socket × 3 çekirdek) |
+| RAM | 16 GB |
+| Disk | 128 GB |
+| Firmware | UEFI, q35 |
+| Network | vmbr1 |
+
+FLARE-VM hazır bir imaj değil, temiz bir Windows'un üstüne çalışan bir kurulum betiği. Betik araçları internetten indirdiği için izolasyon sona kalıyor. Aşağıdaki ekranda ağ kartında VLAN tag'i yok, makine kurulum boyunca lab'in LAN'ından internete çıkıyor. İçinde bir örnek çalıştırmadan önce karta tag `99` vermek şart.
+
+Windows kurulumu diski görmüyor, çünkü disk VirtIO SCSI'ye bağlı. Kurulum ekranında VirtIO ISO'sundan `amd64\w10\vioscsi.inf` sürücüsünü gösterdim, Windows açıldıktan sonra da aynı ISO'daki `virtio-win-gt-x64` paketini kurdum.
 
 {{< slideshow >}}
-  {{< slide src="../part-5/img/flare-vm-desktop.png" caption="FLARE için temiz Windows VM." >}}
-  {{< slide src="../part-5/img/flare-vm-virtio-drivers.png" caption="VirtIO ISO mounted." >}}
-  {{< slide src="../part-5/img/flare-vm-driver-install.png" caption="Windows içinde VirtIO driver kurulumu." >}}
+  {{< slide src="../part-5/img/flare-vm-desktop.png" caption="lab-flarevm donanımı: 6 vCPU, 16 GB RAM, vmbr1, tag yok." >}}
+  {{< slide src="../part-5/img/flare-vm-virtio-drivers.png" caption="Kurulumda VirtIO SCSI sürücüsü seçiliyor." >}}
+  {{< slide src="../part-5/img/flare-vm-driver-install.png" caption="Masaüstünde kalan VirtIO sürücüleri kuruluyor." >}}
 {{< /slideshow >}}
 
-Installer öncesi update/security özelliklerini geçici olarak kapattım. Bu karar sadece VM izolasyonu ve snapshot disipliniyle birlikte mantıklı.
+### Güncellemeyi ve Defender'ı kapatmak
+
+FLARE'in araçları Defender'a zararlı görünüyor, açık kalırsa kurulum sırasında dosyaları silebiliyor. Sırasıyla:
+
+1. `gpedit.msc` → **Windows Update → Configure Automatic Updates** → Disabled
+2. Resource Monitor'da `MsMpEng.exe` → **Suspend Process**
+3. Windows Security'de real-time, cloud-delivered ve sample submission → kapalı
+4. `gpedit.msc` → **Turn off real-time protection** → Enabled
+5. `gpedit.msc` → **Turn off Microsoft Defender Antivirus** → Enabled
+6. Yeniden başlat
+
+Bunlar yalnız bu VM için. Günlük kullandığın Windows'ta yapma.
 
 {{< slideshow >}}
-  {{< slide src="../part-5/img/flare-vm-disable-updates.png" caption="Kurulum sırasında Windows Updates kapatıldı." >}}
-  {{< slide src="../part-5/img/flare-vm-disable-tamper.png" caption="Installer öncesi Tamper Protection kapatıldı." >}}
+  {{< slide src="../part-5/img/flare-vm-disable-updates.png" caption="gpedit.msc açılıyor." >}}
+  {{< slide src="../part-5/img/flare-vm-security-settings.png" caption="Configure Automatic Updates → Disabled." >}}
+  {{< slide src="../part-5/img/flare-vm-disable-tamper.png" caption="MsMpEng.exe, yani Defender'ın kendisi, askıya alınıyor." >}}
+  {{< slide src="../part-5/img/flare-vm-install-script.png" caption="Windows Security'de üç koruma kapalı." >}}
+  {{< slide src="../part-5/img/flare-vm-installer-running.png" caption="Turn off real-time protection → Enabled." >}}
+  {{< slide src="../part-5/img/flare-vm-reboot.png" caption="Turn off Microsoft Defender Antivirus → Enabled, sonra yeniden başlatma." >}}
 {{< /slideshow >}}
 
-Snapshot:
-
-```text
-clean-windows-before-flare
-```
-
-PowerShell:
+Buradan sonra bir şey ters giderse geri dönebilmek için `clean-windows-before-flare` adıyla snapshot aldım. Kurulumun kendisi yönetici PowerShell'de, [FLARE-VM deposundaki](https://github.com/mandiant/flare-vm) adımlarla:
 
 ```powershell
 cd $env:USERPROFILE\Desktop
@@ -104,50 +85,70 @@ Set-ExecutionPolicy Unrestricted -Scope CurrentUser -Force
 ```
 
 {{< slideshow >}}
-  {{< slide src="../part-5/img/flare-vm-install-script.png" caption="FLARE install script desktop üzerinde hazırlandı." >}}
-  {{< slide src="../part-5/img/flare-vm-installer-running.png" caption="FLARE-VM installer çalışıyor." >}}
-  {{< slide src="../part-5/img/flare-vm-reboot.png" caption="Kurulum sırasında reboot normal." >}}
+  {{< slide src="../part-5/img/flare-vm-installed.png" caption="FLARE-VM masaüstü. Duvar kâğıdındaki INTERNET ENABLED yazısı, izolasyonun daha yapılmadığını gösteriyor." >}}
 {{< /slideshow >}}
 
-Snapshot:
+Kurulum bitince ikinci snapshot'ı aldım: `clean-flare-installed`.
 
-```text
-clean-flare-installed
-```
+## REMnux
 
-Önemli ayrım şu: FLARE araçlarının kurulumu internet ister. Bu yüzden araç kurulumunu izolasyondan önce yaptım; kurulum bitince VM izole ağa taşınmalı veya dış path kesilmeli.
+| Özellik | Değer |
+| --- | --- |
+| VM ID / ad | 111 / lab-remnux |
+| CPU | 4 vCPU (2 socket × 2 çekirdek) |
+| RAM | 8 GB |
+| Disk | 128 GB |
+| Network | vmbr1, VLAN 99 |
 
-### REMnux QCOW2 Import
-
-REMnux final IP planı:
-
-```text
-IP:       10.10.99.10
-Gateway:  empty
-DNS:      127.0.0.1 or 10.10.99.10
-```
+[REMnux](https://remnux.org) kurulu bir disk imajı olarak iniyor. Proxmox'ta bu imaj ancak var olan bir VM'e aktarılabiliyor, bu yüzden önce ISO'suz boş bir VM oluşturdum, sonra host'un kabuğunda:
 
 ```bash
 mkdir -p /var/lib/vz/images/remnux
 cd /var/lib/vz/images/remnux
 curl -L -C - --progress-bar -o remnux.qcow2 "<REMNUX_QCOW2_URL>"
+qm importdisk 111 /var/lib/vz/images/remnux/remnux.qcow2 local-zfs
 ```
 
-Import öncesi aynı ID ile boş VM oluşturmak gerekiyor. Sebep şu: `qm importdisk` mevcut bir VM'e import eder; `/etc/pve/qemu-server/<vmid>.conf` dosyası olmalı.
+VM'i başlattığımda REMnux açılmadı, makine CD-ROM'dan ve ağdan boot etmeye çalışıyordu. Aktarılan disk VM'e takılı değildi, Hardware sayfasında "Unused Disk" olarak duruyordu. Diski takıp boot sırasının başına aldım:
 
 ```bash
-qm importdisk 111 /var/lib/vz/images/remnux/remnux.qcow2 local-zfs
 qm set 111 --scsihw virtio-scsi-pci
 qm set 111 --scsi1 local-zfs:vm-111-disk-1
 qm set 111 --boot order=scsi1
 ```
 
 {{< slideshow >}}
-  {{< slide src="../part-5/img/remnux-attach-unused-disk.png" caption="Import sonrası disk unused olarak görünüyor; attach etmek gerekiyor." >}}
-  {{< slide src="../part-5/img/remnux-first-boot.png" caption="Boot order düzeltildikten sonra REMnux açıldı." >}}
+  {{< slide src="../part-5/img/remnux-empty-vm-confirm.png" caption="Aktarımdan önce boş VM: VLAN 99, ISO yok." >}}
+  {{< slide src="../part-5/img/remnux-attach-unused-disk.png" caption="Unused Disk, SCSI 1 olarak takılıyor." >}}
+  {{< slide src="../part-5/img/remnux-first-boot.png" caption="REMnux açıldı." >}}
 {{< /slideshow >}}
 
-### Planlanan INetSim
+## VLAN tag'i izolasyon değil
+
+VLAN 99'un pfSense'te bir bacağı var ve kurulumdan kalma geniş izin kuralı bu bölümü yazdığım aşamada hâlâ duruyor. Tag, trafiği ayırıyor ama kapatmıyor. Kapatan şey [Part 11]({{< ref "/homelab/part-11" >}})'deki kurallar.
+
+İkinci seçenek, VLAN 99'u pfSense'e hiç bağlamamak. Fiziksel karta ve pfSense'e bağlı olmayan bir Proxmox bridge'inde paketin çıkacağı yol olmuyor, firewall kuralında yapılacak bir hata da bunu değiştirmiyor:
+
+```text
+auto vmbr99
+iface vmbr99 inet manual
+    bridge-ports none
+    bridge-stp off
+    bridge-fd 0
+```
+
+Ben `vmbr1` ve tag 99 ile kurdum. İlk gerçek örneği çalıştırmadan önce `vmbr99`'a geçmek daha güvenli olur, çünkü iki makinenin birbirinden başka kimseyle konuşmasına gerek yok.
+
+## INetSim, henüz denenmedi
+
+INetSim, DNS ve HTTP gibi servislerin sahtesini çalıştırıyor. Zararlı bir alan adı sorduğunda her seferinde REMnux'un adresini alacak, bağlandığında da karşısında sahte bir web sunucusu bulacak. Planladığım ağ ayarı:
+
+| Makine | IP | Gateway | DNS |
+| --- | --- | --- | --- |
+| FLARE-VM | 10.10.99.20/24 | 10.10.99.10 | 10.10.99.10 |
+| REMnux | 10.10.99.10/24 | boş | 127.0.0.1 |
+
+REMnux'ta `/etc/inetsim/inetsim.conf`:
 
 ```text
 service_bind_address    10.10.99.10
@@ -156,91 +157,18 @@ dns_default_ip          10.10.99.10
 
 ```bash
 sudo systemctl restart inetsim
-# or
-sudo inetsim
 ```
 
-### Snapshot Disiplini
-
-Bu segmentte snapshot benim için operasyonel güvenlik kuralı:
-
-```text
-clean-windows-before-flare
-clean-flare-installed
-clean-remnux-ready
-sample çalıştırmadan önce snapshot
-analiz sonrası clean snapshot'a revert
-```
-
-Malware analysis ortamında "bir kez çalıştırdım, sonra temizlerim" yaklaşımı güvenilir değil. Temiz state'e dönmek için snapshot temel mekanizma.
-
----
-
-## Karşılaştığım Problemler
-
-**REMnux ilk seferde boot etmedi.** VM CD-ROM/network boot deniyordu. Imported disk'i attach edip boot order'ı düzelttim.
-
-**`qm importdisk` için VM önce var olmalı.** Boş VM gereksiz değil; VM ID ve config dosyasını oluşturuyor.
-
-**Wazuh agent yok.** Bu segmentte outbound path, agent fingerprint ve SIEM gürültüsü istemiyorum.
-
----
-
-## Ne Öğrendim?
-
-Malware isolation'ın sadece firewall rule'a emanet edilmemesi gerektiğini öğrendim. Internal bridge/no uplink modeli daha güvenilir bir başlangıç noktası.
-
-Appliance import tarafında da sırayı öğrendim: önce VM objesi, sonra disk import, sonra attach ve boot order.
-
----
-
-## Doğrulama Kanıtı
-
-FLARE'den:
+İlk örnekten önce FLARE'de çalıştıracağım kontroller ve beklediğim sonuçlar:
 
 ```powershell
-ping 10.10.99.10
-nslookup microsoft.com
-curl http://example.com
-ping 8.8.8.8
+ping 10.10.99.10            # REMnux: OK
+nslookup microsoft.com      # 10.10.99.10
+curl.exe http://example.com # INetSim page
+ping 8.8.8.8                # timeout
+ping 10.10.10.99            # Wazuh: timeout
 ```
 
-Beklenen:
+Her örnekten önce snapshot alıp analizden sonra temiz hâle döneceğim. Bir örneğin geride ne bıraktığını elle temizleyerek bilemem.
 
-```text
-REMnux reachable
-DNS/HTTP fake response
-8.8.8.8 unreachable
-Wazuh/domain VLANs unreachable
-```
-
-REMnux kontrolleri:
-
-```bash
-ip route
-ping 10.10.99.20
-ping 10.10.10.99
-```
-
----
-
-## Sırada Ne Var?
-
-Sırada INetSim final validation ve gerçek sample analizlerinde snapshot disiplinini uygulamak var.
-
----
-
-## Hızlı Referans
-
-```bash
-qm importdisk 111 /var/lib/vz/images/remnux/remnux.qcow2 local-zfs
-qm set 111 --scsihw virtio-scsi-pci
-qm set 111 --scsi1 local-zfs:vm-111-disk-1
-qm set 111 --boot order=scsi1
-```
-
-```powershell
-Unblock-File .\install.ps1
-Set-ExecutionPolicy Unrestricted -Scope CurrentUser -Force
-.\install.ps1
-```
+[Part 10]({{< ref "/homelab/part-10" >}})'da lab'e Windows domain'i ekliyorum: Active Directory, DNS ve DHCP.

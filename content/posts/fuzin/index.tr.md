@@ -56,7 +56,7 @@ fuzin
 fuzin -i                # install moduna girer
 ```
 
-`pacman` kullanıyorsan ve aradığın paket official repo'da yoksa `ESC` tuşuna basınca Fuzin AUR içinde arama yapmak isteyip istemediğini sorar.
+`pacman` kullanıyorsan, `yay` ya da `paru` kuruluysa ve aradığın paket official repo'da yoksa, listede eşleşme kalmadığında `Enter` tuşuna bas. Fuzin AUR içinde arama yapmak isteyip istemediğini sorar.
 
 ### 2. AUR Helper Seçimi
 

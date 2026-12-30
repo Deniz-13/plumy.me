@@ -1,29 +1,34 @@
 {{/*
   Hugo Slide Shortcode — slideshow.html içinde kullanılır
   Parametreler:
-    src     : Resim yolu (zorunlu)
+    src     : Resim yolu (zorunlu). Sayfanın kendi görseli ya da başka
+              bölümünki (../part-3/img/x.png). Görsel WebP olarak yayınlanır.
     caption : Açıklama metni (opsiyonel) — frame altında gösterilir
     alt     : img alt metni (opsiyonel)
 */}}
 {{- $src := .Get "src" -}}
 {{- $resolvedSrc := $src -}}
-{{- $isExternal := or (strings.HasPrefix $src "http://") (strings.HasPrefix $src "https://") (strings.HasPrefix $src "data:") (strings.HasPrefix $src "#") -}}
-{{- if and (not $isExternal) (not (strings.HasPrefix $src "/")) -}}
-  {{- $base := .Page.RelPermalink -}}
-  {{- with .Site.LanguagePrefix -}}
-    {{- if strings.HasPrefix $base . -}}
-      {{- $base = strings.TrimPrefix . $base -}}
-      {{- if not (strings.HasPrefix $base "/") -}}
-        {{- $base = printf "/%s" $base -}}
-      {{- end -}}
+{{- if not (or (hasPrefix $src "/") (hasPrefix $src "#") (hasPrefix $src "data:") (urls.Parse $src).IsAbs) -}}
+  {{- $image := .Page.Resources.Get $src -}}
+  {{- if not $image -}}
+    {{- $target := path.Join "/" .Page.File.Dir $src -}}
+    {{- with site.GetPage (path.Dir (path.Dir $target)) -}}
+      {{- $image = .Resources.Get (path.Join (path.Base (path.Dir $target)) (path.Base $target)) -}}
     {{- end -}}
   {{- end -}}
-  {{- $resolvedSrc = path.Join (path.Dir $base) $src -}}
+  {{- if not $image -}}
+    {{- errorf "slide: görsel bulunamadı: %q (%s)" $src .Position -}}
+  {{- else if in (slice "png" "jpeg") $image.MediaType.SubType -}}
+    {{- $resolvedSrc = ($image.Process "webp q85 text").RelPermalink -}}
+  {{- else -}}
+    {{- $resolvedSrc = $image.RelPermalink -}}
+  {{- end -}}
 {{- end -}}
+{{- $fallbackAlt := cond (eq .Page.Language.Lang "tr") "Slayt görseli" "Slide image" -}}
 <div class="hg-slide" data-caption="{{ .Get "caption" }}">
   <img
     src="{{ $resolvedSrc }}"
-    alt="{{ with .Get "alt" }}{{ . }}{{ else }}{{ with .Get "caption" }}{{ . }}{{ else }}Slayt görseli{{ end }}{{ end }}"
+    alt="{{ .Get "alt" | default (.Get "caption") | default $fallbackAlt }}"
     loading="lazy"
   >
 </div>

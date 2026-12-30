@@ -7,6 +7,7 @@
     return;
   }
 
+  var isTurkish = document.documentElement.lang.indexOf("tr") === 0;
   var lightbox = null;
   var observerStarted = false;
   var observerQueued = false;
@@ -36,7 +37,7 @@
 
     var close = document.createElement("button");
     close.className = "hg-lightbox__close";
-    close.setAttribute("aria-label", "Kapat");
+    close.setAttribute("aria-label", isTurkish ? "Kapat" : "Close");
     close.innerHTML = "&#x2715;";
     lightbox.appendChild(close);
 
@@ -75,7 +76,7 @@
   }
 
   function closeLightbox() {
-    if (!lightbox) {
+    if (!lightbox || !lightbox.classList.contains("open")) {
       return;
     }
 
@@ -155,7 +156,7 @@
       if (dotsWrap) {
         var dot = document.createElement("button");
         dot.className = "hg-slideshow__dot";
-        dot.setAttribute("aria-label", (index + 1) + ". slayt");
+        dot.setAttribute("aria-label", isTurkish ? (index + 1) + ". slayt" : "Slide " + (index + 1));
         dot.addEventListener("click", function () {
           goTo(index);
         });

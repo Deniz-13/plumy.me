@@ -205,13 +205,14 @@
 </style>
 {{ end }}
 
+{{ $tr := eq .Page.Language.Lang "tr" }}
 {{ $id := printf "ss-%d" .Ordinal }}
 <div class="hg-slideshow" id="{{ $id }}" data-slideshow tabindex="0">
   <div class="hg-slideshow__frame">
     {{ .Inner }}
     <span class="hg-slideshow__counter"></span>
-    <button class="hg-slideshow__btn hg-slideshow__btn--prev" aria-label="Önceki slayt">&#8249;</button>
-    <button class="hg-slideshow__btn hg-slideshow__btn--next" aria-label="Sonraki slayt">&#8250;</button>
+    <button class="hg-slideshow__btn hg-slideshow__btn--prev" aria-label="{{ cond $tr "Önceki slayt" "Previous slide" }}">&#8249;</button>
+    <button class="hg-slideshow__btn hg-slideshow__btn--next" aria-label="{{ cond $tr "Sonraki slayt" "Next slide" }}">&#8250;</button>
   </div>
   <p class="hg-slideshow__caption"></p>
   <div class="hg-slideshow__dots"></div>

@@ -56,7 +56,7 @@ fuzin
 fuzin -i                # enters install mode.
 ```
 
-If you are using `pacman` and the package does not exist in the official repositories, press `ESC` and Fuzin will ask whether you want to search the AUR.
+If you are using `pacman` with `yay` or `paru` installed and the package does not exist in the official repositories, press `Enter` once nothing in the list matches and Fuzin will ask whether you want to search the AUR.
 
 ### 2. AUR helpers
 

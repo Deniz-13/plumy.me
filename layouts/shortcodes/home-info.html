@@ -1,0 +1,5 @@
+{{- /* Ana sayfadaki tanıtım metni (hugo.yml, homeInfoParams) */ -}}
+{{- with site.Params.homeInfoParams }}
+<p>{{ .Title | markdownify }}</p>
+{{ .Content | markdownify }}
+{{- end }}
